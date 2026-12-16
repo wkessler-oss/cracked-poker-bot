@@ -15,7 +15,7 @@ Table layout: decision node ``n`` owns ``num_buckets(street) * num_children``
 consecutive float32 slots starting at ``offset[n]``; the slot for bucket
 ``b`` and action ``a`` is ``offset[n] + b * num_children[n] + a``.  Average
 strategy sums use their own offsets (``avg_offset[n] == -1`` means not
-tracked; Pluribus tracks them preflop only).
+tracked; Pluribus tracked them preflop only, we default to all streets).
 
 Parallelism: one batch of iterations runs across numba threads that update
 the shared tables without locks ("Hogwild"), as in most MCCFR

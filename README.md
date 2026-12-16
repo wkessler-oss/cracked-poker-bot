@@ -27,16 +27,19 @@ abstracted game, plus depth-limited real-time subgame solving.
 | `src/pokerbot/solver/blueprint.py` | training schedule (linear CFR, pruning), checkpoints, strategy lookup |
 | `src/pokerbot/solver/leduc.py` | Leduc in the same format: exact-exploitability check of the fast solver |
 | `src/pokerbot/eval/match.py` | duplicate matches between in-abstraction policies |
+| `src/pokerbot/eval/lbr.py` | local best response (numba): exploitability lower bound in mbb/hand |
 | `scripts/tree_size.py` | blueprint memory estimate per abstraction |
 | `scripts/build_abstraction.py` | build bucket tables (~3 min, ~3.3 GB peak RSS for 200 buckets) |
 | `scripts/train_blueprint.py` | train / resume a blueprint with checkpoints |
 | `scripts/eval_blueprint.py` | preflop sanity + duplicate matches vs baselines |
+| `scripts/lbr.py` | LBR on one checkpoint or a whole directory (~590 pairs/s, 'small' tree) |
 
 ## Stage 1 pipeline
 
     .venv/bin/python scripts/build_abstraction.py --buckets 200 --out data/cards_200.npz
     .venv/bin/python scripts/train_blueprint.py --abstraction small --out checkpoints/small200 --minutes 5
     .venv/bin/python scripts/eval_blueprint.py --dir checkpoints/small200
+    .venv/bin/python scripts/lbr.py checkpoints/small200 --all --pairs 100000
 
 `data/` and `checkpoints/` are git-ignored; rebuild them with the commands above.
 
@@ -45,5 +48,5 @@ abstracted game, plus depth-limited real-time subgame solving.
 0. **Foundations** — engine, evaluator, verified CFR core, tree sizing. *(done)*
 1. **Card abstraction (EMD buckets) + numba MCCFR blueprint**, checkpointed. *(pipeline check done)*
 2. Depth-limited subgame solving + action translation.
-3. Evaluation harness: duplicate matches, mbb/hand ± CI, LBR exploitability.
+3. Evaluation harness: duplicate matches, mbb/hand ± CI, LBR exploitability. *(LBR done early, against in-abstraction bets)*
 4. Agent interface + protocol adapters with a hard per-decision time limit.
