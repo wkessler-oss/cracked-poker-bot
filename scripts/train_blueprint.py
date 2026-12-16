@@ -27,6 +27,8 @@ def main():
     ap.add_argument("--discount-every", type=int, default=1_000_000)
     ap.add_argument("--lcfr-until", type=int, default=40_000_000)
     ap.add_argument("--prune-after", type=int, default=20_000_000)
+    ap.add_argument("--avg-streets", default="0123",
+                    help="streets that keep an average strategy (default all; '0' = Pluribus-style)")
     a = ap.parse_args()
     if not (a.minutes or a.iterations):
         ap.error("give --minutes or --iterations")
@@ -39,7 +41,8 @@ def main():
     else:
         cfg = TrainConfig(abstraction=a.abstraction, cards=a.cards, threads=a.threads,
                           discount_every=a.discount_every, lcfr_until=a.lcfr_until,
-                          prune_after=a.prune_after)
+                          prune_after=a.prune_after,
+                          avg_streets=tuple(int(c) for c in a.avg_streets))
         bp = Blueprint.create(cfg, cards)
     st = bp.tree.stats()
     print(f"tree '{bp.config.abstraction}': {st['nodes']:,} nodes; buckets {cards.counts}; "

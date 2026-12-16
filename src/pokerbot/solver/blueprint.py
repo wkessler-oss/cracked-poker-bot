@@ -10,9 +10,12 @@ Schedule (Pluribus-style, in iterations rather than wall-clock minutes):
   ``prune_threshold`` (never on the river or for terminal actions).
 * Regrets are floored at ``regret_floor`` so that pruned actions can recover.
 
-Average strategies are kept for ``avg_streets`` (preflop by default);
-later streets use the current (regret-matched) strategy, which real-time
-search refines at play time.
+Average strategies are kept for ``avg_streets`` (all streets by default).
+Pluribus kept them preflop only and played the current regret-matched
+strategy later, but at our table sizes the memory is cheap and it matters:
+on the 'small'/200 pipeline run, LBR fell from ~3,200 mbb/hand (current
+strategy postflop, 33M-48M iterations) to 1,630 mbb/hand (average strategy
+everywhere, 39M iterations).
 
 Checkpoints are single ``.npz`` files, written atomically (temp file then
 rename); the newest ``keep`` are kept.  A checkpoint records the tree and
@@ -40,7 +43,7 @@ from .flat_mccfr import (
 class TrainConfig:
     abstraction: str = "small"  # betting_tree.PRESETS key
     cards: str = "data/cards_200.npz"
-    avg_streets: tuple[int, ...] = (0,)
+    avg_streets: tuple[int, ...] = (0, 1, 2, 3)
     batch: int = 20_000  # iterations per parallel batch
     discount_every: int = 1_000_000
     lcfr_until: int = 40_000_000
