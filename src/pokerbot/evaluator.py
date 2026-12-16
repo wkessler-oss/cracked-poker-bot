@@ -53,20 +53,38 @@ def _top_bits(mask: int, n: int) -> int:
     return out << (4 * (5 - n))
 
 
+@nb.njit(cache=True, inline="always")
+def _highest(mask: int) -> int:
+    for r in range(12, -1, -1):
+        if mask >> r & 1:
+            return r
+    return -1
+
+
 @nb.njit(cache=True)
 def evaluate(cards) -> int:
-    """Strength of a 5-7 card hand given as an int array/tuple of cards."""
-    suit_mask = np.zeros(4, np.int64)
-    counts = np.zeros(13, np.int64)
+    """Strength of a 5-7 card hand given as an int array of cards.
+
+    Allocation-free (it runs inside parallel solver loops): per-suit rank
+    masks, then per-rank multiplicities as bit-sliced counters, so "ranks
+    held exactly twice" etc. are single bit masks.
+    """
+    s0 = s1 = s2 = s3 = 0
     for c in cards:
-        r = c >> 2
-        suit_mask[c & 3] |= 1 << r
-        counts[r] += 1
+        bit = 1 << (c >> 2)
+        su = c & 3
+        if su == 0:
+            s0 |= bit
+        elif su == 1:
+            s1 |= bit
+        elif su == 2:
+            s2 |= bit
+        else:
+            s3 |= bit
 
     # Flush / straight flush.  With at most 7 cards a flush cannot coexist with
     # quads or a full house, so it is safe to return early.
-    for s in range(4):
-        m = suit_mask[s]
+    for m in (s0, s1, s2, s3):
         n = 0
         x = m
         while x:
@@ -78,48 +96,42 @@ def evaluate(cards) -> int:
                 return 8 << 20 | sh << 16
             return 5 << 20 | _top_bits(m, 5)
 
-    quad = -1
-    trip1 = -1
-    trip2 = -1
-    pair1 = -1
-    pair2 = -1
-    singles = 0
-    all_mask = 0
-    for r in range(12, -1, -1):
-        k = counts[r]
-        if k:
-            all_mask |= 1 << r
-        if k == 4:
-            quad = r
-        elif k == 3:
-            if trip1 < 0:
-                trip1 = r
-            elif trip2 < 0:
-                trip2 = r
-        elif k == 2:
-            if pair1 < 0:
-                pair1 = r
-            elif pair2 < 0:
-                pair2 = r
-        elif k == 1:
-            singles |= 1 << r
+    # bit-sliced count per rank: b0 = 1s bit, b1 = 2s bit, b2 = 4s bit
+    b0 = b1 = b2 = 0
+    for m in (s0, s1, s2, s3):
+        c0 = b0 & m
+        b0 ^= m
+        c1 = b1 & c0
+        b1 ^= c0
+        b2 |= c1
+    all_mask = s0 | s1 | s2 | s3
+    quads = b2
+    trips = b0 & b1 & ~b2
+    pairs = b1 & ~b0 & ~b2
+    singles = b0 & ~b1 & ~b2
 
-    if quad >= 0:
-        kick = all_mask & ~(1 << quad)
-        return 7 << 20 | quad << 16 | (_top_bits(kick, 1) >> 4)
-    if trip1 >= 0 and (trip2 >= 0 or pair1 >= 0):
-        pr = trip2 if trip2 > pair1 else pair1
-        return 6 << 20 | trip1 << 16 | pr << 12
+    if quads:
+        q = _highest(quads)
+        kick = all_mask & ~(1 << q)
+        return 7 << 20 | q << 16 | (_top_bits(kick, 1) >> 4)
+    if trips:
+        t1 = _highest(trips)
+        rest = (trips & ~(1 << t1)) | pairs
+        if rest:
+            return 6 << 20 | t1 << 16 | _highest(rest) << 12
     sh = _straight_high(all_mask)
     if sh >= 0:
         return 4 << 20 | sh << 16
-    if trip1 >= 0:
-        return 3 << 20 | trip1 << 16 | (_top_bits(singles, 2) >> 4)
-    if pair2 >= 0:
-        kick = all_mask & ~(1 << pair1) & ~(1 << pair2)
-        return 2 << 20 | pair1 << 16 | pair2 << 12 | (_top_bits(kick, 1) >> 8)
-    if pair1 >= 0:
-        return 1 << 20 | pair1 << 16 | (_top_bits(singles, 3) >> 4)
+    if trips:
+        return 3 << 20 | _highest(trips) << 16 | (_top_bits(singles, 2) >> 4)
+    if pairs:
+        p1 = _highest(pairs)
+        rest = pairs & ~(1 << p1)
+        if rest:
+            p2 = _highest(rest)
+            kick = all_mask & ~(1 << p1) & ~(1 << p2)
+            return 2 << 20 | p1 << 16 | p2 << 12 | (_top_bits(kick, 1) >> 8)
+        return 1 << 20 | p1 << 16 | (_top_bits(singles, 3) >> 4)
     return _top_bits(singles, 5)
 
 
