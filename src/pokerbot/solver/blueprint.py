@@ -112,8 +112,13 @@ class Blueprint:
             batch_fn(step, arrays, self.off, self.avg_off, self.regret, self.ssum, card_args,
                      prune_prob, cfg.prune_threshold, cfg.regret_floor,
                      nb.get_num_threads() if parallel else 1)
-            self.seconds += time.time() - t
+            dt = time.time() - t
+            self.seconds += dt
             self.iterations += step
+            if dt > 5.0 and step <= 100_000:
+                # A batch normally takes well under a second: this is the OS
+                # paging our tables (memory pressure) or suspending us.
+                log(f"  WARNING: batch of {step:,} iterations took {dt:.0f}s (memory pressure?)")
             if self.iterations <= cfg.lcfr_until and self.iterations % cfg.discount_every == 0:
                 k = self.iterations // cfg.discount_every
                 self.regret *= np.float32(k / (k + 1))
