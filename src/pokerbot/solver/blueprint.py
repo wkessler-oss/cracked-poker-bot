@@ -34,8 +34,11 @@ import numpy as np
 
 from ..abstraction.betting_tree import PRESETS, BettingTree, build_tree
 from ..abstraction.buckets import CardAbstraction
+from ..abstraction.isomorphism import BINOM
+from ..cards import cards_from_str
 from .flat_mccfr import (
-    hunl_batch_parallel, hunl_batch_serial, regret_matching_np, seed_numba, table_layout, tree_arrays,
+    dummy_card_args, hunl_batch_parallel, hunl_batch_serial, lossless_counts, regret_matching_np,
+    seed_numba, table_layout, tree_arrays,
 )
 
 
@@ -53,17 +56,23 @@ class TrainConfig:
     regret_floor: float = -3.1e8
     threads: int = 0  # 0 = numba default (all cores)
     seed: int = 0
+    # Small-deck test game: deal only these cards (e.g. "TsJsQsKsAsThJhQhKhAh")
+    # with lossless perfect-recall buckets instead of the card abstraction.
+    # Empty = real HUNL.  Used to check the solver against exact exploitability.
+    deck: str = ""
 
 
 @dataclass
 class Blueprint:
     config: TrainConfig
     tree: BettingTree
-    cards: CardAbstraction
+    cards: CardAbstraction | None  # None for small-deck test games
     regret: np.ndarray
     ssum: np.ndarray
     off: np.ndarray
     avg_off: np.ndarray
+    bucket_counts: tuple
+    deck_cards: np.ndarray
     iterations: int = 0
     seconds: float = 0.0
     history: list = field(default_factory=list)
@@ -72,10 +81,20 @@ class Blueprint:
     @staticmethod
     def create(config: TrainConfig, cards: CardAbstraction | None = None) -> "Blueprint":
         tree = build_tree(PRESETS[config.abstraction])
-        cards = cards or CardAbstraction.load(config.cards)
-        off, avg_off, n, n_avg = table_layout(tree, cards.counts, config.avg_streets)
+        if config.deck:
+            deck = np.array(sorted(cards_from_str(config.deck)), np.int64)
+            cards, counts = None, lossless_counts(len(deck))
+        else:
+            deck = np.arange(52, dtype=np.int64)
+            cards = cards or CardAbstraction.load(config.cards)
+            counts = cards.counts
+        off, avg_off, n, n_avg = table_layout(tree, counts, config.avg_streets)
         return Blueprint(config, tree, cards, np.zeros(n, np.float32), np.zeros(n_avg, np.float32),
-                         off, avg_off)
+                         off, avg_off, tuple(counts), deck)
+
+    @property
+    def lossless(self) -> bool:
+        return bool(self.config.deck)
 
     @property
     def memory_bytes(self) -> int:
@@ -92,7 +111,7 @@ class Blueprint:
         seed_numba(cfg.seed + self.iterations)
         batch_fn = hunl_batch_parallel if parallel else hunl_batch_serial
         arrays = tree_arrays(self.tree)
-        card_args = self.cards.numba_args()
+        card_args = dummy_card_args() if self.lossless else self.cards.numba_args()
         target = self.iterations + iterations if iterations else None
         start = time.time()
         last_ckpt = last_log = start
@@ -111,7 +130,8 @@ class Blueprint:
             t = time.time()
             batch_fn(step, arrays, self.off, self.avg_off, self.regret, self.ssum, card_args,
                      prune_prob, cfg.prune_threshold, cfg.regret_floor,
-                     nb.get_num_threads() if parallel else 1)
+                     nb.get_num_threads() if parallel else 1,
+                     self.deck_cards, self.lossless, BINOM)
             dt = time.time() - t
             self.seconds += dt
             self.iterations += step
@@ -153,9 +173,12 @@ class Blueprint:
 
     # ------------------------------------------------------------ io
     def _fingerprint(self) -> dict:
-        return {"abstraction": self.config.abstraction, "nodes": self.tree.num_nodes,
-                "buckets": list(self.cards.counts), "avg_streets": list(self.config.avg_streets),
-                "regret_size": int(self.regret.size)}
+        fp = {"abstraction": self.config.abstraction, "nodes": self.tree.num_nodes,
+              "buckets": list(self.bucket_counts), "avg_streets": list(self.config.avg_streets),
+              "regret_size": int(self.regret.size)}
+        if self.config.deck:  # only present for test games, so old checkpoints still load
+            fp["deck"] = self.config.deck
+        return fp
 
     def save_checkpoint(self, directory: str | Path, keep: int = 3) -> Path:
         d = Path(directory)

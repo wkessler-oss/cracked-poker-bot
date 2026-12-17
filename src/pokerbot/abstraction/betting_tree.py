@@ -44,6 +44,13 @@ class ActionAbstraction:
 # Presets for sizing experiments.  Preflop fractions: with blinds 50/100 a
 # 0.5 open is a min-raise to 2bb, 0.75 -> 2.5bb, 1.0 -> 3bb.
 PRESETS = {
+    # Solver test game only (small-deck hold'em, exact exploitability):
+    # one pot-sized bet per street plus all-in, 890 nodes.
+    "micro": ActionAbstraction(
+        sizes=(((1.0,),), ((1.0,),), ((1.0,),), ((1.0,),)),
+        max_raises=(2, 1, 1, 1),
+        name="micro",
+    ),
     "tiny": ActionAbstraction(
         sizes=(((0.75,), (1.0,)), ((0.75,),), ((0.75,),), ((0.75,),)),
         max_raises=(3, 2, 2, 2),
