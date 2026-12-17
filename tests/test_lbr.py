@@ -1,4 +1,5 @@
 import itertools
+import random
 
 import numpy as np
 import pytest
@@ -44,7 +45,7 @@ def test_wp_vector_exact_streets_match_brute_force(n_known):
 
 
 def test_wp_vector_flop_sampling_is_close():
-    c = [12, 25, 3, 40, 7, 18, 33]
+    c = random.Random(7).sample(range(52), 7)  # LBR hole, opponent hole, flop
     v = _wp(c[0], c[1], np.array(c[4:]), 3, samples=4000)
     assert v[hole_index(c[2], c[3])] == pytest.approx(_brute(c[0], c[1], (c[2], c[3]), c[4:7]), abs=0.03)
 

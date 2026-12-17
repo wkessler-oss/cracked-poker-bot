@@ -30,12 +30,17 @@ abstracted game, plus depth-limited real-time subgame solving.
 | `src/pokerbot/eval/lbr.py` | local best response (numba): exploitability lower bound in mbb/hand |
 | `src/pokerbot/search/subgame.py` | vector-form CFR+ subgame solver over 1,326-combo ranges (river) |
 | `src/pokerbot/search/river_pack.py` | every river search tree a blueprint can reach, packed for numba |
+| `src/pokerbot/agent/translation.py` | pseudo-harmonic action translation (Ganzfried & Sandholm 2013) |
+| `src/pokerbot/agent/blueprint_agent.py` | real-game agent: blueprint + translation, optional river search with a time budget |
+| `src/pokerbot/eval/arena.py` | `Agent` interface, masked player views, real-game duplicate matches |
+| `src/pokerbot/eval/bots.py` | rule-based baselines (call-station, all-in, min-raise, fixed pot fraction, random sizes) |
 | `src/pokerbot/eval/smalldeck.py` | exact exploitability on 10-card lossless hold'em (solver correctness check) |
 | `scripts/tree_size.py` | blueprint memory estimate per abstraction |
 | `scripts/build_abstraction.py` | build bucket tables (~3 min, ~3.3 GB peak RSS for 200 buckets) |
 | `scripts/train_blueprint.py` | train / resume a blueprint with checkpoints |
 | `scripts/eval_blueprint.py` | preflop sanity + duplicate matches vs baselines |
 | `scripts/lbr.py` | LBR on one checkpoint or a whole directory (~590 pairs/s 'small', ~52 'medium') |
+| `scripts/arena.py` | real-game duplicate matches: agent vs baselines, search vs blueprint |
 | `scripts/smalldeck_check.py` | production solver on the small-deck game, exact exploitability curve (~2 min) |
 
 ## Stage 1 pipeline
@@ -76,3 +81,33 @@ the blueprint's bet sizes, on the medium/500 blueprint (2,000 paired deals):
 | blueprint | +1,651 ± 668 | |
 | + river search, 200 iterations | +662 ± 670 | -990 ± 129 |
 | + river search, 50 iterations | +775 ± 654 | -845 ± 144 |
+
+### Real-game agent
+
+`BlueprintAgent` plays the real game (any bet size, 200bb ACPC stacks).
+Off-tree opponent raises are mapped onto the blueprint's sizes with
+pseudo-harmonic randomised translation; its own bets reuse the blueprint's
+pot fraction on the real pot.  If the abstract tree cannot follow the hand
+(e.g. a raise past the tree's raise cap) the agent is *desynced* and
+checks/calls for the rest of the hand.  `python scripts/arena.py
+checkpoints/medium500` reproduces the table below.
+
+medium/500 blueprint, no search, 20,000 duplicate pairs per opponent
+(~4,000 hands/s, 1.6 GB peak):
+
+| opponent | mbb/hand | hands desynced | raises translated |
+|---|---|---|---|
+| call-station | +2,342 ± 203 | 0% | 0 |
+| all-in | +2,308 ± 406 | 0% | 0 |
+| min-raise | +3,813 ± 414 | 1.95% | 80,593 |
+| raise-0.6pot | +6,007 ± 525 | 0.29% | 93,009 |
+| raise-3pot | +554 ± 535 | 3.80% | 47,450 |
+| random | +2,023 ± 351 | 2.77% | 33,988 |
+
+The weak spot is 3x-pot overbets: the largest flop size is 1.25x pot, so a
+3x bet is translated to all-in about half the time.  River search does not
+help there because every such hand is all-in or folded before the river.
+
+River search (200 iterations) vs the plain blueprint agent, 1,000 duplicate
+pairs: +92 ± 609 mbb/hand (too few hands to resolve); 589 river solves,
+mean 0.64 s, slowest decision 1.13 s.

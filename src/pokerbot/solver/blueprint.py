@@ -171,6 +171,17 @@ class Blueprint:
         base = self.off[node] + bucket * k
         return regret_matching_np(self.regret[base : base + k].astype(np.float64))
 
+    def strategy_rows(self, node: int, buckets: np.ndarray, average: bool = True) -> np.ndarray:
+        """Vectorised ``strategy``: (len(buckets), k) probabilities."""
+        k = int(self.tree.num_children[node])
+        cols = np.arange(k)
+        cur = regret_matching_np(self.regret[self.off[node] + buckets[:, None] * k + cols].astype(np.float64))
+        if not average or self.avg_off[node] < 0:
+            return cur
+        w = self.ssum[self.avg_off[node] + buckets[:, None] * k + cols].astype(np.float64)
+        tot = w.sum(axis=1, keepdims=True)
+        return np.where(tot > 0, w / np.where(tot > 0, tot, 1.0), cur)
+
     # ------------------------------------------------------------ io
     def _fingerprint(self) -> dict:
         fp = {"abstraction": self.config.abstraction, "nodes": self.tree.num_nodes,

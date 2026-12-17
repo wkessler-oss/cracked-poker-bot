@@ -124,3 +124,19 @@ def lookup_bucket(street, a, b, board, fc, tc, rc, fp, tp, rp, ft, tt, rt, binom
         return tt[d, h]
     d, h = canonical_lookup(a, b, board[:5], rc, rp, binom, perms)
     return rt[d, h]
+
+
+@nb.njit(cache=True)
+def all_buckets(street, board, hole_cards, fc, tc, rc, fp, tp, rp, ft, tt, rt, binom, perms):
+    """Bucket of every hole combo on ``board`` (0 for combos that overlap it)."""
+    out = np.zeros(hole_cards.shape[0], np.int64)
+    nb_ = (0, 3, 4, 5)[street]
+    for h in range(hole_cards.shape[0]):
+        a, b = hole_cards[h, 0], hole_cards[h, 1]
+        clash = False
+        for i in range(nb_):
+            if board[i] == a or board[i] == b:
+                clash = True
+        if not clash:
+            out[h] = lookup_bucket(street, a, b, board, fc, tc, rc, fp, tp, rp, ft, tt, rt, binom, perms)
+    return out

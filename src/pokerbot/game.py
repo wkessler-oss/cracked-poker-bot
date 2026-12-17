@@ -15,6 +15,7 @@ engine deterministic given a deal, which duplicate evaluation relies on.
 """
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass, field
 from enum import IntEnum
 
@@ -79,6 +80,12 @@ class Deal:
     @staticmethod
     def random(rng: np.random.Generator) -> "Deal":
         c = deal(rng, 9)
+        return Deal(hole=((c[0], c[1]), (c[2], c[3])), board=tuple(c[4:9]))
+
+    @staticmethod
+    def sample(rng: "random.Random") -> "Deal":
+        """A uniformly random deal drawn with Python's ``random`` module."""
+        c = rng.sample(range(52), 9)
         return Deal(hole=((c[0], c[1]), (c[2], c[3])), board=tuple(c[4:9]))
 
     def swapped(self) -> "Deal":
