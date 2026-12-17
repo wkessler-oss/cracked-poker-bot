@@ -254,14 +254,16 @@ def pair_mass(ranges, order, n_valid, hole_cards, cardbuf):
 class Subgame:
     """One street of real-time search rooted at a live state (river: to the end)."""
 
-    def __init__(self, root, ranges: np.ndarray, abstraction=SEARCH_RIVER):
+    def __init__(self, root, ranges: np.ndarray, abstraction=SEARCH_RIVER, board=None):
+        """``board`` overrides ``root.board`` (agents track betting on a
+        card-free replica of the game and pass the real board here)."""
         if root.street != 3:
             raise NotImplementedError("depth-limited subgames before the river come later")
         self.root = root
         self.tree = build_tree(abstraction, root=root, stop_after_street=root.street)
         if self.tree.num_children.max() > MAXK:
             raise ValueError("too many actions for the subgame solver")
-        self.board = np.array(root.board, np.int64)
+        self.board = np.array(root.board if board is None else board, np.int64)
         self.strength, self.order, self.n_valid = board_strengths(self.board, HOLE_CARDS)
         self.ranges = np.zeros((2, NUM_HOLES))
         self.ranges[:, self.order] = np.asarray(ranges, np.float64)[:, self.order]  # board-compatible only
