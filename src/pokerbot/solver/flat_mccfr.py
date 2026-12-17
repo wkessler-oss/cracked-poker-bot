@@ -135,39 +135,107 @@ def traverse(n, p, depth, buckets, sd,
 # HUNL: sample a deal, bucket it, traverse for both players
 # ---------------------------------------------------------------------------
 
+@nb.njit(cache=True)
+def lossless_buckets(small, D, binom, out):
+    """Perfect-recall bucket codes for a small-deck deal (solver test games).
+
+    ``small`` holds 9 indices into a D-card deck: hole0 (2), hole1 (2),
+    flop (3), turn, river.  For each seat q, the code on each street encodes
+    its hole cards and the board *in street order*, densely:
+
+        street 0: hole pair                        C(D, 2) codes
+        street 1: code * C(D-2, 3) + flop set      ranked among unseen cards
+        street 2: code * (D-5)     + turn card     ranked among unseen cards
+        street 3: code * (D-6)     + river card    ranked among unseen cards
+
+    A bucket therefore determines everything the player has seen, so the
+    abstraction is lossless and the game has perfect recall.
+    """
+    for q in range(2):
+        a, b = small[2 * q], small[2 * q + 1]
+        lo = a if a < b else b
+        hi = b if a < b else a
+        code = hi * (hi - 1) // 2 + lo
+        out[q, 0] = code
+        fr = 0  # colex rank of the flop among the D-2 non-hole cards
+        for i in range(3):
+            c = small[4 + i]
+            pos = c - (lo < c) - (hi < c)
+            k = 0
+            for j in range(3):
+                if small[4 + j] < c:
+                    k += 1
+            fr += binom[pos, k + 1]
+        code = code * binom[D - 2, 3] + fr
+        out[q, 1] = code
+        t = small[7]
+        rt = t
+        for i in range(7):
+            if i != 2 * (1 - q) and i != 2 * (1 - q) + 1 and small[i] < t:
+                rt -= 1
+        code = code * (D - 5) + rt
+        out[q, 2] = code
+        r = small[8]
+        rr = r
+        for i in range(8):
+            if i != 2 * (1 - q) and i != 2 * (1 - q) + 1 and small[i] < r:
+                rr -= 1
+        out[q, 3] = code * (D - 6) + rr
+
+
+def lossless_counts(D: int) -> tuple[int, int, int, int]:
+    from math import comb
+
+    c0 = comb(D, 2)
+    c1 = c0 * comb(D - 2, 3)
+    return (c0, c1, c1 * (D - 5), c1 * (D - 5) * (D - 6))
+
+
 def _hunl_batch(n_iters, tree_arrays, off, avg_off, regret, ssum, card_args,
-                prune_prob, prune_threshold, regret_floor, n_chunks):
+                prune_prob, prune_threshold, regret_floor, n_chunks,
+                deck_cards, lossless, binom):
     """Run ``n_iters`` iterations.  Work is split into one chunk per thread so
     that each thread allocates its buffers once (allocation inside parallel
-    loops serialises on the allocator and kills scaling)."""
+    loops serialises on the allocator and kills scaling).
+
+    Cards are dealt from ``deck_cards`` (all 52 for real HUNL).  With
+    ``lossless`` the buckets are perfect-recall codes (small-deck test games)
+    instead of the card abstraction's lookup tables.
+    """
     kind, street, player, committed, child_start, num_children, child = tree_arrays
+    D = deck_cards.shape[0]
     per = (n_iters + n_chunks - 1) // n_chunks
     root_value = 0.0
     for ch in nb.prange(n_chunks):
         lo = ch * per
         hi = min(n_iters, lo + per)
-        deck = np.arange(52)
+        idx = np.arange(D)
+        small = np.empty(9, np.int64)
         board = np.empty(5, np.int64)
         buckets = np.empty((2, 4), np.int64)
         seven = np.empty(7, np.int64)
         scratch = np.empty(MAX_DEPTH * 2 * MAX_ACTIONS)
         local = 0.0
         for _ in range(lo, hi):
-            for i in range(9):  # partial Fisher-Yates: deck[:9] is the deal
-                j = i + np.random.randint(52 - i)
-                t = deck[i]
-                deck[i] = deck[j]
-                deck[j] = t
+            for i in range(9):  # partial Fisher-Yates: idx[:9] is the deal
+                j = i + np.random.randint(D - i)
+                t = idx[i]
+                idx[i] = idx[j]
+                idx[j] = t
+                small[i] = idx[i]
             for i in range(5):
-                board[i] = deck[4 + i]
-                seven[2 + i] = deck[4 + i]
+                board[i] = deck_cards[small[4 + i]]
+                seven[2 + i] = board[i]
+            if lossless:
+                lossless_buckets(small, D, binom, buckets)
             s0 = 0
             s1 = 0
             for q in range(2):
-                a, b = deck[2 * q], deck[2 * q + 1]
-                buckets[q, 0] = preflop_class(a, b)
-                for s in range(1, 4):
-                    buckets[q, s] = lookup_bucket(s, a, b, board, *card_args)
+                a, b = deck_cards[small[2 * q]], deck_cards[small[2 * q + 1]]
+                if not lossless:
+                    buckets[q, 0] = preflop_class(a, b)
+                    for s in range(1, 4):
+                        buckets[q, s] = lookup_bucket(s, a, b, board, *card_args)
                 seven[0] = a
                 seven[1] = b
                 if q == 0:
@@ -182,6 +250,17 @@ def _hunl_batch(n_iters, tree_arrays, off, avg_off, regret, ssum, card_args,
                                   scratch, prune, prune_threshold, regret_floor)
         root_value += local
     return root_value
+
+
+def dummy_card_args():
+    """Correctly typed, tiny stand-ins for ``CardAbstraction.numba_args()``
+    (lossless small-deck games never read them)."""
+    from ..abstraction.isomorphism import BINOM, SUIT_PERMS
+
+    c = np.zeros(1, np.int32)
+    pm = np.zeros(1, np.int8)
+    t = np.zeros((1, 1), np.uint16)
+    return (c, c, c, pm, pm, pm, t, t, t, BINOM, SUIT_PERMS)
 
 
 hunl_batch_serial = nb.njit(_hunl_batch)
