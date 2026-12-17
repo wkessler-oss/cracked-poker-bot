@@ -19,7 +19,7 @@ import numpy as np
 
 from ..game import RIVER, Action, ActionType, Deal, GameConfig, HUNLState
 
-DECISION, FOLD, SHOWDOWN = 0, 1, 2
+DECISION, FOLD, SHOWDOWN, LEAF = 0, 1, 2, 3  # LEAF: depth limit reached (subgames)
 _DUMMY_DEAL = Deal(hole=((0, 1), (2, 3)), board=(4, 5, 6, 7, 8))
 
 
@@ -79,6 +79,15 @@ PRESETS = {
 }
 
 
+# Real-time search on the river: richer sizes, a superset of the blueprint
+# presets' river sizes (so LBR / blueprint actions always exist in the subgame).
+SEARCH_RIVER = ActionAbstraction(
+    sizes=((), (), (), ((0.33, 0.5, 0.75, 1.0, 1.5, 2.0), (0.5, 0.75, 1.0), (1.0,))),
+    max_raises=(0, 0, 0, 3),
+    name="search-river",
+)
+
+
 @dataclass
 class BettingTree:
     abstraction: ActionAbstraction
@@ -93,6 +102,7 @@ class BettingTree:
     # per edge (children are contiguous per node)
     child: np.ndarray = field(default=None)
     edge_amount: np.ndarray = field(default=None)  # -1 fold, 0 call/check, else raise_to
+    edge_mark: np.ndarray = field(default=None)  # edge is also an action of ``mark`` (see build_tree)
 
     @property
     def num_nodes(self) -> int:
@@ -137,14 +147,21 @@ def abstract_actions(state: HUNLState, abst: ActionAbstraction) -> list[Action]:
     return acts
 
 
-def build_tree(abst: ActionAbstraction, config: GameConfig = GameConfig(), button: int = 0) -> BettingTree:
-    """Build the tree for a hand where seat ``button`` has the button.
+def build_tree(abst: ActionAbstraction, config: GameConfig = GameConfig(), button: int = 0,
+               root: HUNLState | None = None, stop_after_street: int | None = None,
+               mark: ActionAbstraction | None = None) -> BettingTree:
+    """Build the betting tree, driving the real rules engine.
 
-    The solver uses button=0 and maps seats to positions; position, not seat,
-    is what matters strategically.
+    Default: the whole hand, seat ``button`` on the button (the solver uses
+    button=0 and maps seats to positions).  For real-time search, ``root``
+    roots the tree at a live game state and ``stop_after_street`` turns every
+    non-terminal node past that street into a LEAF (depth limit).  On the
+    river the tree simply ends at FOLD / SHOWDOWN.  ``mark`` flags the edges
+    that are also actions of another abstraction (e.g. which search-tree
+    actions the blueprint itself could take), in ``edge_mark``.
     """
     kind, street, player, committed = [], [], [], []
-    edges: list[list[tuple[int, int]]] = []  # per node: [(amount, child id)]
+    edges: list[list[tuple[int, int, bool]]] = []  # per node: [(amount, child id, marked)]
 
     def add(state: HUNLState) -> int:
         nid = len(kind)
@@ -157,14 +174,20 @@ def build_tree(abst: ActionAbstraction, config: GameConfig = GameConfig(), butto
         if state.is_terminal:
             kind.append(SHOWDOWN); player.append(-1)
             return nid
+        if stop_after_street is not None and state.street > stop_after_street:
+            kind.append(LEAF); player.append(-1)
+            return nid
         kind.append(DECISION); player.append(state.to_act)
+        marked = set(abstract_actions(state, mark)) if mark is not None else None
         for a in abstract_actions(state, abst):
             cid = add(state.child(a))
             amt = -1 if a.kind == ActionType.FOLD else (0 if a.kind == ActionType.CALL else a.amount)
-            edges[nid].append((amt, cid))
+            edges[nid].append((amt, cid, marked is None or a in marked))
         return nid
 
-    add(HUNLState.new_hand(config, _DUMMY_DEAL, button))
+    add(root.clone() if root is not None else HUNLState.new_hand(config, _DUMMY_DEAL, button))
+    if root is not None:
+        config = root.config
 
     n = len(kind)
     num_children = np.array([len(e) for e in edges], np.int32)
@@ -180,6 +203,7 @@ def build_tree(abst: ActionAbstraction, config: GameConfig = GameConfig(), butto
         committed=np.array(committed, np.int32),
         child_start=child_start,
         num_children=num_children,
-        child=np.array([c for _, c in flat], np.int64),
-        edge_amount=np.array([a for a, _ in flat], np.int32),
+        child=np.array([c for _, c, _ in flat], np.int64),
+        edge_amount=np.array([a for a, _, _ in flat], np.int32),
+        edge_mark=np.array([m for _, _, m in flat], np.bool_),
     )
