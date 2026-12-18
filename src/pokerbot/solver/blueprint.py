@@ -36,6 +36,7 @@ from ..abstraction.betting_tree import PRESETS, BettingTree, build_tree
 from ..abstraction.buckets import CardAbstraction
 from ..abstraction.isomorphism import BINOM
 from ..cards import cards_from_str
+from ..game import GameConfig
 from .flat_mccfr import (
     dummy_card_args, hunl_batch_parallel, hunl_batch_serial, lossless_counts, regret_matching_np,
     seed_numba, table_layout, tree_arrays,
@@ -60,6 +61,9 @@ class TrainConfig:
     # with lossless perfect-recall buckets instead of the card abstraction.
     # Empty = real HUNL.  Used to check the solver against exact exploitability.
     deck: str = ""
+    # Stack depth in big blinds (blinds 50/100).  ACPC uses 200; the 6-max
+    # target plays about 100.
+    stack_bb: int = 200
 
 
 @dataclass
@@ -80,7 +84,7 @@ class Blueprint:
     # ------------------------------------------------------------ setup
     @staticmethod
     def create(config: TrainConfig, cards: CardAbstraction | None = None) -> "Blueprint":
-        tree = build_tree(PRESETS[config.abstraction])
+        tree = build_tree(PRESETS[config.abstraction], GameConfig(stack=config.stack_bb * 100))
         if config.deck:
             deck = np.array(sorted(cards_from_str(config.deck)), np.int64)
             cards, counts = None, lossless_counts(len(deck))
