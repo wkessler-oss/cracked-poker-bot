@@ -119,6 +119,18 @@ class HUNLState:
         s.min_raise_inc = config.big_blind
         return s
 
+    @classmethod
+    def street_root(cls, config: GameConfig, cards: Deal, button: int, chips_each: int,
+                    street: int) -> "HUNLState":
+        """The start of a postflop ``street`` with ``chips_each`` committed by
+        both players: how a two-player pot from a ring game is embedded (dead
+        money from folded players is split into both commitments, which only
+        shifts each player's payoffs by a constant)."""
+        if not FLOP <= street <= RIVER or not 0 < chips_each < config.stack:
+            raise ValueError("street_root needs a postflop street and chips behind")
+        return cls(config=config, cards=cards, button=button, committed=[chips_each, chips_each],
+                   street=street, to_act=1 - button, min_raise_inc=config.big_blind)
+
     def clone(self) -> "HUNLState":
         return HUNLState(
             config=self.config,

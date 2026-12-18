@@ -1,0 +1,417 @@
+"""The ring-game agent: a preflop blueprint, heads-up search after the flop,
+and an equity rule for multiway pots.
+
+Preflop.  The agent follows the preflop blueprint for the table size
+(``multiway/preflop.py``), keeping a pointer into its tree.  Other players'
+raises are mapped onto the tree's raise sizes by pseudo-harmonic
+translation of their pot fraction; its own raises are re-expressed as the
+same pot fraction of the real pot.  Every action multiplies the actor's
+belief (a weight per hole combo) by the blueprint's probability of that
+action.  If the tree cannot follow the hand (an open-limp, too many
+raises), the agent is "lost" for the rest of the preflop and uses the
+equity rule.
+
+Two-player pots.  If exactly two players see a postflop street, that pot is
+embedded as a heads-up game (``HUNLState.street_root``): the pot so far is
+split evenly into both players' commitments, stacks become the effective
+stack, chips are scaled to a 100-chip big blind, the player first to act is
+the heads-up big blind.  The agent then runs the heads-up search from the
+players' beliefs: depth-limited flop/turn subgames with leaf values from a
+heads-up blueprint, the exact river solver on the river, re-solving when an
+opponent leaves the subgame's action set.  If the opponent acted on the
+street before the agent's first decision, it first solves from the start of
+the street (part of the time budget), to read that action with a strategy.
+
+Multiway pots (and a lost preflop).  The agent estimates its equity against
+the other players' beliefs by Monte Carlo and compares it with the pot
+odds: raise when far ahead, call when the price is right, otherwise
+check/fold; bet when checked to with enough equity.
+
+``search_seconds`` is a hard per-decision limit, as in the heads-up agent.
+"""
+from __future__ import annotations
+
+import random
+import time
+
+import numpy as np
+
+from ..abstraction.betting_tree import SEARCH_RIVER
+from ..abstraction.equity import HOLE_CARDS
+from ..abstraction.isomorphism import hole_index, preflop_class
+from ..agent.blueprint_agent import translate_action
+from ..agent.translation import translate_raise
+from ..game import RIVER as HU_RIVER
+from ..game import Action, ActionType, Deal, GameConfig, HUNLState
+from ..search.depth_limited import DepthLimitedSubgame
+from ..search.subgame import Subgame
+from .arena import TableAgent
+from .equity import equity
+from .preflop import DECISION, PreflopBlueprint
+from .table import FLOP, PREFLOP, RIVER, TableConfig, TableState
+
+NUM_HOLES = len(HOLE_CARDS)
+COMBO_CLASS = np.array([preflop_class(int(a), int(b)) for a, b in HOLE_CARDS])
+HU_BB = 100  # the heads-up engine's big blind
+_DUMMY = Deal(hole=((0, 1), (2, 3)), board=(4, 5, 6, 7, 8))
+
+
+class _HeadsUp:
+    """A two-player postflop street embedded as a heads-up game."""
+
+    def __init__(self, real: TableState, street: int, seats: list[int]):
+        n = real.n
+        oop = min(seats, key=lambda s: (s - real.button - 1) % n)  # first to act postflop
+        ip = seats[0] if seats[1] == oop else seats[1]
+        self.street, self.oop, self.ip = street, oop, ip
+        self.scale = HU_BB / real.config.big_blind
+        pot0 = sum(real.committed) - sum(real.street_bet)
+        rem = [real.stacks[s] - (real.committed[s] - real.street_bet[s]) for s in (oop, ip)]
+        self.c_each = max(1, int(round(pot0 * self.scale / 2)))
+        eff = int(round(min(rem) * self.scale))
+        self.config = GameConfig(stack=self.c_each + max(eff, 1), small_blind=HU_BB // 2, big_blind=HU_BB)
+        self.state = HUNLState.street_root(self.config, _DUMMY, 0, self.c_each, min(street, HU_RIVER))
+
+    def hu_seat(self, real_seat: int) -> int:
+        return 0 if real_seat == self.ip else 1  # heads-up seat 0 is the button (in position)
+
+    def to_hu(self, real: TableState, seat: int, a: Action) -> Action:
+        """A real action (taken in ``real``) as a legal heads-up action."""
+        if a.kind != ActionType.RAISE:
+            if a.kind == ActionType.FOLD and not self.state.can_fold():
+                return Action.call()
+            return a
+        b = self.state.raise_bounds()
+        if b is None:
+            return Action.call()
+        if a.amount >= real.street_bet[seat] + real.remaining(seat):  # real all-in
+            return Action.raise_to(b[1])
+        total = self.c_each + int(round(a.amount * self.scale))
+        return Action.raise_to(min(max(total, b[0]), b[1]))
+
+
+class RingAgent(TableAgent):
+    def __init__(self, preflop: dict[int, PreflopBlueprint], hu_blueprint, seed: int = 0, *,
+                 search_seconds: float | None = 5.0, search_iters: int = 100_000, k_cont: int = 4,
+                 runouts: int = 1, equity_samples: int = 300, time_margin: float | None = None,
+                 name: str = "ring-agent"):
+        self.preflop = preflop
+        self.hu_bp = hu_blueprint
+        self.rng = random.Random(seed)
+        self.search_seconds, self.search_iters = search_seconds, search_iters
+        self.k_cont, self.runouts = k_cont, runouts
+        self.equity_samples = equity_samples
+        if search_seconds is not None and time_margin is None:
+            time_margin = max(0.05, 0.05 * search_seconds)
+        self.time_margin = time_margin or 0.0
+        self.name = name
+        self.hands = 0
+        self.preflop_lost = 0  # hands where the preflop tree lost the hand
+        self.hu_solves = 0
+        self.solve_iterations = 0
+        self.equity_decisions = 0
+        self.timeouts = 0
+        self.max_decision_seconds = 0.0
+        self._tables: dict = {}
+        self._iter_seconds: dict[int, float] = {}  # slowest recent iteration, per street
+
+    def warmup(self) -> None:
+        """Compile the numba code paths (some seconds) before the first timed decision."""
+        board = [4, 5, 6, 7, 8]
+        config = GameConfig(stack=10_000, small_blind=HU_BB // 2, big_blind=HU_BB)
+        for street in (FLOP, FLOP + 1):
+            st = HUNLState.street_root(config, _DUMMY, 0, 1_000, street)
+            DepthLimitedSubgame(st, np.ones((2, NUM_HOLES)), self.hu_bp, searcher=0,
+                                board=board[: street + 2], k_cont=self.k_cont,
+                                runouts=self.runouts).solve(2)
+        st = HUNLState.street_root(config, _DUMMY, 0, 1_000, HU_RIVER)
+        Subgame(st, np.ones((2, NUM_HOLES)), SEARCH_RIVER, board=np.asarray(board, np.int64)).solve(2)
+        equity((0, 1), board[:3], [np.ones(NUM_HOLES)], 10, random.Random(0))
+
+    # ------------------------------------------------------------ hand state
+    def new_hand(self, seat: int, n: int, button: int) -> None:
+        super().new_hand(seat, n, button)
+        self.hands += 1
+        self.real: TableState | None = None
+        self.seen = 0
+        self.beliefs = np.ones((n, NUM_HOLES))
+        self.pf = self.preflop.get(n)
+        self.pf_node = 0
+        self.pf_lost = self.pf is None
+        self.first = button if n == 2 else (button + 3) % n  # first to act preflop
+        self.hu: _HeadsUp | None = None
+        self.sub = None
+        self.sub_node = 0
+
+    def _tree_seat(self, seat: int) -> int:
+        return (seat - self.first) % self.n
+
+    def _lose_preflop(self) -> None:
+        if not self.pf_lost:
+            self.pf_lost = True
+            self.preflop_lost += 1
+
+    # ------------------------------------------------------------ syncing
+    def _sync(self, view: TableState) -> None:
+        if self.real is None:
+            self.real = TableState.new_hand(view.config, view.stacks, view.button,
+                                            [(-1, -1)] * view.n, (-1,) * 5)
+        flat = [(st, s, a) for st, h in enumerate(view.history) for s, a in h]
+        for st, s, a in flat[self.seen :]:
+            if s != self.seat:
+                self._observe(st, s, a)
+            self.real.apply(a)
+            self.seen += 1
+
+    def _observe(self, street: int, seat: int, a: Action) -> None:
+        if street == PREFLOP:
+            e = self._pf_edge(seat, a)
+            if e is None:
+                self._lose_preflop()
+            else:
+                self._pf_advance(seat, e)
+            return
+        hu = self.hu
+        if hu is None or hu.street != street:
+            return  # multiway, or a street the agent has not reached a decision on yet
+        ha = hu.to_hu(self.real, seat, a)
+        if self.sub is not None:
+            t, n = self.sub.tree, self.sub_node
+            e = translate_action(t, n, hu.state, ha, self.rng)
+            s0 = int(t.child_start[n])
+            exact = e is not None and hu.state.child(ha).committed == list(t.committed[t.child[s0 + e]])
+            if e is not None:
+                self.beliefs[seat] *= self.sub.strategy(n)[:, e]
+            if exact:
+                self.sub_node = int(t.child[s0 + e])
+            else:
+                self.sub = None
+        hu.state.apply(ha)
+
+    # ------------------------------------------------------------ preflop
+    def _pf_table(self, node: int) -> np.ndarray:
+        key = (self.n, node)
+        if key not in self._tables:
+            self._tables[key] = self.pf.strategy_table(node)
+        return self._tables[key]
+
+    def _pf_edge(self, seat: int, a: Action) -> int | None:
+        if self.pf_lost:
+            return None
+        t, node = self.pf.tree, self.pf_node
+        if t.kind[node] != DECISION or t.player[node] != self._tree_seat(seat):
+            return None
+        s0, k = int(t.child_start[node]), int(t.num_children[node])
+        amounts = t.edge_amount[s0 : s0 + k]
+        if a.kind == ActionType.FOLD:
+            hit = np.flatnonzero(amounts == -1)
+            return int(hit[0]) if len(hit) else None
+        if a.kind == ActionType.CALL:
+            hit = np.flatnonzero(amounts == 0)
+            return int(hit[0]) if len(hit) else None
+        c = t.committed[node]
+        q = int(t.player[node])
+        top, pot = int(c.max()), int(c.sum())
+        to_call = top - int(c[q])
+        edges = [e for e in range(k) if amounts[e] > 0]
+        if not edges:
+            return None
+        real = self.real
+        if a.amount >= real.street_bet[seat] + real.remaining(seat):  # real all-in
+            allin = [e for e in edges if amounts[e] >= t.stack]
+            if allin:
+                return allin[0]
+        fracs = [(amounts[e] - top) / (pot + to_call) for e in edges]
+        x = (a.amount - real.max_bet()) / (real.pot + real.to_call(seat))
+        return edges[translate_raise(x, fracs, self.rng)]
+
+    def _pf_advance(self, seat: int, e: int) -> None:
+        self.beliefs[seat] *= self._pf_table(self.pf_node)[COMBO_CLASS, e]
+        t = self.pf.tree
+        self.pf_node = int(t.child[t.child_start[self.pf_node] + e])
+
+    def _pf_act(self, hole) -> Action | None:
+        if self.pf_lost:
+            return None
+        t, node, real = self.pf.tree, self.pf_node, self.real
+        if t.kind[node] != DECISION or t.player[node] != self._tree_seat(self.seat):
+            self._lose_preflop()
+            return None
+        probs = self.pf.strategy(node, preflop_class(*hole))
+        e = self.rng.choices(range(len(probs)), weights=probs)[0]
+        amt = int(t.edge_amount[t.child_start[node] + e])
+        self._pf_advance(self.seat, e)
+        if amt < 0:
+            return Action.fold() if real.can_fold() else Action.call()
+        if amt == 0:
+            return Action.call()
+        b = real.raise_bounds()
+        if b is None:
+            return Action.call()
+        if amt >= t.stack:
+            return Action.raise_to(b[1])
+        c = t.committed[node]
+        q = int(t.player[node])
+        f = (amt - int(c.max())) / (int(c.sum()) + int(c.max()) - int(c[q]))
+        target = real.max_bet() + f * (real.pot + real.to_call())
+        return Action.raise_to(int(min(max(round(target), b[0]), b[1])))
+
+    # ------------------------------------------------------------ acting
+    def act(self, view: TableState) -> Action:
+        t0 = time.perf_counter()
+        deadline = t0 + self.search_seconds - self.time_margin if self.search_seconds else None
+        self._sync(view)
+        real = self.real
+        hole = view.hole[self.seat]
+        action = None
+        if real.street == PREFLOP:
+            action = self._pf_act(hole)
+        elif self._heads_up_street(real.street):
+            action = self._hu_act(view, hole, deadline)
+        if action is None:
+            action = self._equity_act(view)
+        real.apply(action)
+        self.seen += 1
+        self.max_decision_seconds = max(self.max_decision_seconds, time.perf_counter() - t0)
+        return action
+
+    def _heads_up_street(self, street: int) -> bool:
+        folded_before = {s for st in range(street) for s, a in self.real.history[st]
+                         if a.kind == ActionType.FOLD}
+        return self.n - len(folded_before) == 2 and len(self.real.in_hand()) == 2
+
+    # ------------------------------------------------------------ heads-up search
+    def _hu_act(self, view: TableState, hole, deadline) -> Action | None:
+        real = self.real
+        st = real.street
+        if self.hu is None or self.hu.street != st:
+            self.hu = _HeadsUp(real, st, real.in_hand())
+            self.sub = None
+            prior = real.history[st]  # opponent actions already taken this street
+            if prior:
+                root = self.hu.state.clone()
+                budget = None if deadline is None else time.perf_counter() + 0.4 * (deadline - time.perf_counter())
+                self._solve(root, view, budget)
+                if self.sub is None:
+                    return None
+                for s, a in prior:
+                    self._observe_hu_prior(s, a)
+        hs = self.hu.state
+        if hs.is_terminal or hs.to_act != self.hu.hu_seat(self.seat):
+            return None  # the embedding lost the hand: fall back to the equity rule
+        if self.sub is None:
+            self._solve(self.hu.state, view, deadline)
+            if self.sub is None:
+                return None
+        sub, node = self.sub, self.sub_node
+        t = sub.tree
+        probs = sub.strategy(node)[hole_index(*hole)]
+        e = self.rng.choices(range(len(probs)), weights=probs)[0]
+        amt = int(t.edge_amount[t.child_start[node] + e])
+        ha = Action.fold() if amt < 0 else Action.call() if amt == 0 else Action.raise_to(amt)
+        self.beliefs[self.seat] *= sub.strategy(node)[:, e]
+        self.sub_node = int(t.child[t.child_start[node] + e])
+        action = self._hu_to_real(ha)
+        self.hu.state.apply(ha)
+        return action
+
+    def _observe_hu_prior(self, seat: int, a: Action) -> None:
+        """Replay an action taken before the heads-up context existed (its
+        real state is reconstructed from the table history)."""
+        hu = self.hu
+        before = self._real_before(seat, a)
+        ha = hu.to_hu(before, seat, a)
+        if self.sub is not None:
+            t, n = self.sub.tree, self.sub_node
+            e = translate_action(t, n, hu.state, ha, self.rng)
+            s0 = int(t.child_start[n])
+            exact = e is not None and hu.state.child(ha).committed == list(t.committed[t.child[s0 + e]])
+            if e is not None:
+                self.beliefs[seat] *= self.sub.strategy(n)[:, e]
+            if exact:
+                self.sub_node = int(t.child[s0 + e])
+            else:
+                self.sub = None
+        hu.state.apply(ha)
+
+    def _real_before(self, seat: int, a: Action) -> TableState:
+        """The real state just before (seat, a) on the current street."""
+        r = TableState.new_hand(self.real.config, self.real.stacks, self.real.button,
+                                [(-1, -1)] * self.n, (-1,) * 5)
+        for st, h in enumerate(self.real.history):
+            for s, x in h:
+                if st == self.real.street and s == seat and x == a:
+                    return r
+                r.apply(x)
+        return r
+
+    def _hu_to_real(self, ha: Action) -> Action:
+        """A heads-up action (in the embedded game) as a legal real action."""
+        real, hu = self.real, self.hu
+        if ha.kind != ActionType.RAISE:
+            if ha.kind == ActionType.FOLD and not real.can_fold():
+                return Action.call()
+            return ha
+        b = real.raise_bounds()
+        if b is None:
+            return Action.call()
+        amt = min(max(int(round((ha.amount - hu.c_each) / hu.scale)), b[0]), b[1])
+        hb = hu.state.raise_bounds()
+        if hb is not None and ha.amount >= hb[1] and amt >= b[1] - 1:
+            amt = b[1]  # all-in for the effective stack is all-in for the shorter player
+        return Action.raise_to(amt)
+
+    def _solve(self, state: HUNLState, view: TableState, deadline) -> None:
+        hu = self.hu
+        ranges = np.stack([self.beliefs[hu.ip], self.beliefs[hu.oop]])
+        board = [c for c in view.board if c >= 0]
+        if state.street == HU_RIVER:
+            sub = Subgame(state, ranges, SEARCH_RIVER, board=np.asarray(board, np.int64))
+        else:
+            sub = DepthLimitedSubgame(state, ranges, self.hu_bp, searcher=hu.hu_seat(self.seat),
+                                      board=board, k_cont=self.k_cont, runouts=self.runouts,
+                                      rng=self.rng)
+        for p in range(2):
+            tot = sub.ranges[p].sum()
+            if tot > 0:
+                sub.ranges[p] /= tot
+            else:
+                sub.ranges[p, sub.order] = 1.0 / sub.n_valid
+        # Stop before an iteration predicted to cross the deadline: 1.5x the slowest of
+        # the last five, or before any, of the last solve on this street.
+        recent: list[float] = []
+        while sub.iterations < self.search_iters:
+            now = time.perf_counter()
+            guess = max(recent[-5:]) if recent else self._iter_seconds.get(state.street)
+            if deadline is not None and (now >= deadline or (guess and now + 1.5 * guess > deadline)):
+                break
+            sub.solve(1)
+            recent.append(time.perf_counter() - now)
+        if recent:
+            self._iter_seconds[state.street] = max(recent[-5:])
+        if sub.iterations == 0:
+            self.timeouts += 1
+            self.sub = None
+            return
+        self.hu_solves += 1
+        self.solve_iterations += sub.iterations
+        self.sub, self.sub_node = sub, 0
+
+    # ------------------------------------------------------------ equity rule
+    def _equity_act(self, view: TableState) -> Action:
+        self.equity_decisions += 1
+        real, me = self.real, self.seat
+        opps = [s for s in real.in_hand() if s != me]
+        eq = equity(view.hole[me], view.visible_board(), [self.beliefs[o] for o in opps],
+                    self.equity_samples, self.rng)
+        k = len(opps)
+        to_call, pot = real.to_call(), real.pot
+        b = real.raise_bounds()
+        if to_call > 0:
+            odds = to_call / (pot + to_call)
+            if b is not None and eq > 0.75 - 0.08 * (k - 1):
+                return Action.raise_to(int(min(max(real.max_bet() + pot + to_call, b[0]), b[1])))
+            return Action.call() if eq > odds + 0.05 else Action.fold()
+        if b is not None and eq > 0.6 - 0.07 * (k - 1):
+            return Action.raise_to(int(min(max(real.max_bet() + 2 * pot // 3, b[0]), b[1])))
+        return Action.call()
