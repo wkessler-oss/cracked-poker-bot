@@ -140,7 +140,7 @@ def test_search_agent_respects_time_budget(bp):
     agent.warmup()
     duplicate_match(agent, RandomBot(2), 15, seed=4)
     assert agent.solves > 0
-    assert agent.max_decision_seconds < 0.2 + 0.5  # one chunk of overshoot at most
+    assert agent.max_decision_seconds < 0.2  # a hard limit
 
 
 def test_search_agent_in_tree_self_play(bp):
@@ -172,7 +172,7 @@ def test_turn_search_respects_time_budget(bp):
     agent.warmup()
     duplicate_match(agent, RandomBot(2), 10, seed=4)
     assert agent.solves_by_street[2] > 0
-    assert agent.max_decision_seconds < 0.2 + 0.5
+    assert agent.max_decision_seconds < 0.2
 
 
 def test_paired_difference_of_identical_matches_is_zero():
@@ -181,3 +181,19 @@ def test_paired_difference_of_identical_matches_is_zero():
     b = duplicate_match(CallBot(), MinRaiseBot(), 20, seed=3)
     d = paired_difference(a, b)
     assert d.mbb_per_hand == 0 and d.ci95 == 0
+
+
+def test_flop_search_hard_time_limit(bp):
+    agent = BlueprintAgent(bp, seed=5, search_iters=10_000, search_seconds=0.15,
+                           search_streets=(1, 2, 3), flop_search="always")
+    agent.warmup()
+    duplicate_match(agent, RandomBot(6), 8, seed=8)
+    assert agent.solves_by_street[1] > 0 and agent.timeouts == 0
+    assert agent.max_decision_seconds < 0.15
+
+
+def test_time_limit_too_small_for_any_iteration_checks_or_calls(bp):
+    agent = BlueprintAgent(bp, seed=5, search_iters=100, search_seconds=0.01, search_streets=(2, 3))
+    agent.warmup()
+    duplicate_match(agent, CallBot(), 5, seed=9)  # still legal
+    assert agent.timeouts > 0 and agent.solve_iterations == 0
