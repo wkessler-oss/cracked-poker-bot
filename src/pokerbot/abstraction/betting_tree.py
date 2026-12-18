@@ -86,6 +86,19 @@ SEARCH_RIVER = ActionAbstraction(
     max_raises=(0, 0, 0, 3),
     name="search-river",
 )
+# Depth-limited search on the flop and turn: the medium blueprint's sizes
+# plus a 2x-pot overbet (and a small turn bet).  Bets the tree lacks are not
+# translated inside a subgame: the agent re-solves from the real state.
+SEARCH_FLOP = ActionAbstraction(
+    sizes=((), ((0.33, 0.75, 1.25, 2.0), (0.75,), (1.0,)), (), ()),
+    max_raises=(0, 3, 0, 0),
+    name="search-flop",
+)
+SEARCH_TURN = ActionAbstraction(
+    sizes=((), (), ((0.33, 0.5, 1.0, 2.0), (1.0,)), ()),
+    max_raises=(0, 0, 3, 0),
+    name="search-turn",
+)
 
 
 @dataclass

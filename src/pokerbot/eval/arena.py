@@ -77,3 +77,14 @@ def duplicate_match(a: Agent, b: Agent, pairs: int, seed: int = 0,
     scale = 1000.0 / config.big_blind
     ci = 1.96 * per_pair.std(ddof=1) / math.sqrt(pairs) * scale if pairs > 1 else float("inf")
     return ArenaResult(MatchResult(per_pair.mean() * scale, ci, pairs), time.time() - t, per_pair)
+
+
+def paired_difference(x: ArenaResult, y: ArenaResult, config: GameConfig = GameConfig()) -> MatchResult:
+    """x - y for two matches played on the same deals (same seed and pairs):
+    the card luck common to both cancels, so the interval is much tighter."""
+    if len(x.per_pair) != len(y.per_pair):
+        raise ValueError("matches must have the same number of pairs")
+    d = x.per_pair - y.per_pair
+    scale = 1000.0 / config.big_blind
+    ci = 1.96 * d.std(ddof=1) / math.sqrt(len(d)) * scale if len(d) > 1 else float("inf")
+    return MatchResult(d.mean() * scale, ci, len(d))
