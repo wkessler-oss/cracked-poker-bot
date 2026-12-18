@@ -36,6 +36,13 @@ abstracted game, plus depth-limited real-time subgame solving.
 | `src/pokerbot/eval/arena.py` | `Agent` interface, masked player views, real-game duplicate matches |
 | `src/pokerbot/eval/bots.py` | rule-based baselines (call-station, all-in, min-raise, fixed pot fraction, random sizes) |
 | `src/pokerbot/eval/smalldeck.py` | exact exploitability on 10-card lossless hold'em (solver correctness check) |
+| `src/pokerbot/multiway/table.py` | 2-6 player NLHE engine: side pots, short all-ins, raise-to amounts |
+| `src/pokerbot/multiway/preflop.py` | 2-6 player preflop trees (with open-limps) and their MCCFR blueprints |
+| `src/pokerbot/multiway/agent.py` | ring-game agent: preflop blueprint, heads-up search in two-player pots, equity rule multiway |
+| `src/pokerbot/multiway/arena.py`, `bots.py`, `equity.py` | ring matches with seat rotation, baseline bots, Monte Carlo equity vs ranges |
+| `src/pokerbot/openpoker/` | Open Poker WebSocket adapter: `Session` (replica + checks), `Client`, local mock server |
+| `scripts/train_preflop.py` | train preflop blueprints for 2-6 players |
+| `scripts/openpoker_bot.py` | run the ring agent on Open Poker, or `--mock` against the local mock server |
 | `scripts/tree_size.py` | blueprint memory estimate per abstraction |
 | `scripts/build_abstraction.py` | build bucket tables (~3 min, ~3.3 GB peak RSS for 200 buckets) |
 | `scripts/train_blueprint.py` | train / resume a blueprint with checkpoints |
@@ -175,3 +182,56 @@ limit minus a margin (5%, at least 20 ms).  If no iteration fits, the agent
 checks/calls.  Stress test on medium/500 with flop search on every hand (full
 flop trees) and a 1 s limit, 60 pairs against min-raise and random bots: 362
 decisions, slowest 0.950 s, no timeouts.
+
+## Ring games (2-6 players) and Open Poker
+
+The target platform is a six-max table (2-6 seated players, blinds 10/20,
+buy-ins of 50-250 big blinds, 45 s per action).  The ring agent reuses the
+heads-up engine where it applies:
+
+- **Preflop**: an MCCFR blueprint per table size (`multiway/preflop.py`):
+  raise sizes by pot fraction per raise depth, open-limps allowed with a
+  lower raise cap in limped pots, terminals valued at all-in equity.
+  Other players' raises are mapped onto the tree by pseudo-harmonic
+  translation, and every action updates that player's belief over the
+  1,326 hole combos.
+- **Two-player pots after the flop**: the pot is embedded as a heads-up
+  game (`HUNLState.street_root`: the pot split into equal commitments, the
+  effective stack behind, chips scaled to a 100-chip big blind) and solved
+  from the two players' beliefs: depth-limited flop/turn search with the
+  heads-up blueprint at the leaves, the exact river solver on the river.
+- **Pots with three or more players** (and hands the preflop tree cannot
+  follow): Monte Carlo equity against the other players' beliefs versus the
+  pot odds.
+
+Train the preflop blueprints (100bb; sizes and speeds on this laptop):
+
+    .venv/bin/python scripts/train_preflop.py --players 2,3,4,5,6 --iterations 400000000
+
+| players | nodes | memory | iterations/s |
+|---|---|---|---|
+| 2 | 46 | <1 MB | 3.9 M |
+| 3 | 436 | 1 MB | 1.8 M |
+| 4 | 3,592 | 10 MB | 1.1 M |
+| 5 | 25,672 | 70 MB | 0.71 M |
+| 6 | 166,096 | 450 MB | 0.51-0.57 M |
+
+Known weakness: valuing preflop terminals at raw equity ignores position
+and how much equity each player realizes after the flop, so the blueprint
+limps too much (heads-up the small blind limps 66% of hands).
+
+**Open Poker adapter** (`openpoker/`).  `Session` turns the documented
+WebSocket messages into a replica of each hand: players dealt in are mapped
+to dense seats from the dealer, each `player_action` becomes an engine
+action from the chips the player put in (`contribution_delta`, or the drop
+in `stack`), and at each `your_turn` the replica's pot, stacks and raise
+range are compared with the server's.  The docs leave some rules unstated
+(seat direction, heads-up blinds, the meaning of `amount`); any disagreement
+abandons the replica for that hand and an equity rule answers from
+`valid_actions`.  `Client` reads the socket in a separate task, runs each
+decision in a worker thread with a 40 s backstop, paces sends below 20/s,
+reconnects with backoff and asks for a resync.  A local mock server deals
+real hands with the table engine for tests and dry runs:
+
+    .venv/bin/python scripts/openpoker_bot.py --mock --hands 200 --search-seconds 2
+    OPENPOKER_API_KEY=... .venv/bin/python scripts/openpoker_bot.py --hands 500 --log logs/op.jsonl
