@@ -58,3 +58,26 @@ def test_save_load_roundtrip(tmp_path):
     b2 = PreflopBlueprint.load(path)
     assert b2.iterations == bp.iterations
     assert np.array_equal(b2.ssum, bp.ssum)
+
+
+def test_limp_tree_follows_the_table_rules_and_caps_limped_pots():
+    from pokerbot.multiway.preflop import PreflopAbstraction
+    from pokerbot.game import ActionType
+    abst = PreflopAbstraction(limp=True, limp_max_raises=3)
+    tree = build_preflop_tree(6, 100, abst)
+    s0, k = int(tree.child_start[0]), int(tree.num_children[0])
+    assert list(tree.edge_amount[s0 : s0 + k]) == [-1, 0, 250, 10_000]  # UTG may limp
+    rng = random.Random(11)
+    for _ in range(300):
+        node, s = 0, tree.root_state()
+        while tree.kind[node] == DECISION:
+            e = rng.randrange(int(tree.num_children[node]))
+            amt = int(tree.edge_amount[tree.child_start[node] + e])
+            s.apply(Action.fold() if amt < 0 else Action.call() if amt == 0 else Action.raise_to(amt))
+            node = int(tree.child[tree.child_start[node] + e])
+            assert list(tree.committed[node]) == s.committed
+        hist = s.history[0]
+        first_raise = next((i for i, (_, a) in enumerate(hist) if a.kind == ActionType.RAISE), len(hist))
+        limped = any(a.kind == ActionType.CALL and p != 4 for p, a in hist[:first_raise])  # seat 4 = SB
+        if limped:
+            assert sum(a.kind == ActionType.RAISE for _, a in hist) <= 3
