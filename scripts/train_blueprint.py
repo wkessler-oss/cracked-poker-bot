@@ -29,6 +29,7 @@ def main():
     ap.add_argument("--prune-after", type=int, default=20_000_000)
     ap.add_argument("--avg-streets", default="0123",
                     help="streets that keep an average strategy (default all; '0' = Pluribus-style)")
+    ap.add_argument("--stack-bb", type=int, default=200, help="stack depth in big blinds")
     a = ap.parse_args()
     if not (a.minutes or a.iterations):
         ap.error("give --minutes or --iterations")
@@ -39,7 +40,7 @@ def main():
         bp = Blueprint.load(latest, cards)
         print(f"resumed {latest} at {bp.iterations:,} iterations")
     else:
-        cfg = TrainConfig(abstraction=a.abstraction, cards=a.cards, threads=a.threads,
+        cfg = TrainConfig(abstraction=a.abstraction, cards=a.cards, threads=a.threads, stack_bb=a.stack_bb,
                           discount_every=a.discount_every, lcfr_until=a.lcfr_until,
                           prune_after=a.prune_after,
                           avg_streets=tuple(int(c) for c in a.avg_streets))
