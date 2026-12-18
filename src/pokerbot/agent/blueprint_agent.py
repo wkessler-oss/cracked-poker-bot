@@ -121,12 +121,16 @@ class BlueprintAgent(Agent):
                  search_seconds: float | None = None, average: bool = True,
                  river_abstraction: ActionAbstraction = SEARCH_RIVER,
                  search_streets: tuple[int, ...] = (RIVER,), flop_search: str = "off-tree",
-                 k_cont: int = 4, runouts: int = 1, name: str | None = None):
-        """``search_iters`` > 0 turns on search for ``search_streets``;
-        ``search_seconds`` additionally caps each solve's wall time (it stops
-        after the chunk that crosses the budget).  ``flop_search`` is
-        "off-tree" or "always"; ``k_cont`` and ``runouts`` configure
-        depth-limited subgames."""
+                 k_cont: int = 4, runouts: int = 1, time_margin: float | None = None,
+                 name: str | None = None):
+        """``search_iters`` > 0 turns on search for ``search_streets``.
+
+        ``search_seconds`` is a hard per-decision limit, measured from entering
+        ``act``: the solver runs one iteration at a time and never starts one
+        predicted to end later than ``search_seconds - time_margin`` (default
+        margin: 5% of the limit, at least 20 ms).  If not even one iteration
+        fits, the agent checks/calls.  ``flop_search`` is "off-tree" or
+        "always"; ``k_cont`` and ``runouts`` configure depth-limited subgames."""
         if flop_search not in ("off-tree", "always"):
             raise ValueError("flop_search must be 'off-tree' or 'always'")
         if blueprint.cards is None:
@@ -141,6 +145,9 @@ class BlueprintAgent(Agent):
         self.search_streets = tuple(search_streets)
         self.flop_search = flop_search
         self.k_cont, self.runouts = k_cont, runouts
+        if search_seconds is not None and time_margin is None:
+            time_margin = max(0.02, 0.05 * search_seconds)
+        self.time_margin = time_margin or 0.0
         self.card_args = blueprint.cards.numba_args()
         self.name = name or ("blueprint+search" if search_iters else "blueprint")
         # counters over the agent's lifetime
@@ -152,6 +159,7 @@ class BlueprintAgent(Agent):
         self.solves_by_street = [0, 0, 0, 0]
         self.solve_seconds = 0.0
         self.solve_iterations = 0
+        self.timeouts = 0  # decisions where no solver iteration fitted the limit
         self.max_decision_seconds = 0.0
 
     def warmup(self) -> None:
@@ -283,6 +291,7 @@ class BlueprintAgent(Agent):
     # ------------------------------------------------------------ acting
     def act(self, view: HUNLState) -> Action:
         t0 = time.perf_counter()
+        deadline = t0 + self.search_seconds - self.time_margin if self.search_seconds else None
         self._sync(view)
         hole = view.cards.hole[self.seat]
         board = view.board
@@ -290,7 +299,7 @@ class BlueprintAgent(Agent):
         if self.sub is not None and not self._sub_live():
             self.sub = None
         if self._use_search():
-            action = self._act_search(hole, board)
+            action = self._act_search(hole, board, deadline)
             self._track(action)
         elif self._in_sync():
             node = self.node
@@ -325,17 +334,15 @@ class BlueprintAgent(Agent):
         ok = not self.desynced and t.kind[n] == DECISION and int(t.street[n]) == self.real.street
         return n if ok else -1
 
-    def _solve(self, board) -> None:
+    def _solve(self, board, deadline: float | None) -> None:
         real = self.real
         ranges = self.beliefs.copy()
         if real.street == RIVER:
             sub = Subgame(real, ranges, self.river_abstraction, board=np.asarray(board, np.int64))
-            chunk = 25
         else:
             sub = DepthLimitedSubgame(real, ranges, self.bp, searcher=self.seat, board=board,
                                       anchor=self._anchor(), k_cont=self.k_cont,
                                       runouts=self.runouts, rng=self.rng)
-            chunk = 4
         # normalise each seat's range over board-compatible hands; an
         # impossible history (belief all zero) falls back to uniform
         for p in range(2):
@@ -345,21 +352,31 @@ class BlueprintAgent(Agent):
             else:
                 sub.ranges[p, sub.order] = 1.0 / sub.n_valid
         t0 = time.perf_counter()
-        if not self.search_seconds:
-            chunk = self.search_iters
-        while sub.iterations < self.search_iters:
-            sub.solve(min(chunk, self.search_iters - sub.iterations))
-            if self.search_seconds and time.perf_counter() - t0 >= self.search_seconds:
-                break
+        if deadline is None:
+            sub.solve(self.search_iters)
+        else:
+            # one iteration at a time; stop before one that is predicted to
+            # cross the deadline (1.5x the slowest of the last five)
+            recent: list[float] = []
+            while sub.iterations < self.search_iters:
+                now = time.perf_counter()
+                if now >= deadline or (recent and now + 1.5 * max(recent[-5:]) > deadline):
+                    break
+                sub.solve(1)
+                recent.append(time.perf_counter() - now)
         self.solves += 1
         self.solves_by_street[real.street] += 1
         self.solve_iterations += sub.iterations
         self.solve_seconds += time.perf_counter() - t0
         self.sub, self.sub_node, self.sub_street = sub, 0, real.street
 
-    def _act_search(self, hole, board) -> Action:
+    def _act_search(self, hole, board, deadline: float | None) -> Action:
         if self.sub is None:
-            self._solve(board)
+            self._solve(board, deadline)
+            if self.sub.iterations == 0:  # nothing fitted the time limit
+                self.sub = None
+                self.timeouts += 1
+                return Action.call()
         t, n = self.sub.tree, self.sub_node
         h = hole_index(*hole)
         probs = self.sub.strategy(n)[h]

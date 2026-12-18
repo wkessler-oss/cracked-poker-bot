@@ -164,5 +164,14 @@ raise-3pot), mbb/hand:
 | random | +6,943 ± 2,290 | +2,229 ± 1,605 | +4,714 ± 2,679 | 547/714/372 | 1.36 s |
 
 Mean solve 0.6-0.9 s (120-163 iterations); no check/call fallbacks.  The
-run took 4.6 hours on the laptop (single process, ~1.8 GB).  The budget is
-checked every 4 iterations, so a full flop tree can overshoot it by ~0.6 s.
+run took 4.6 hours on the laptop (single process, ~1.8 GB).  In that run
+the budget was checked every 4 iterations and the slowest decision took
+1.59 s.
+
+Time limit.  `search_seconds` is now a hard per-decision limit, measured
+from entering `act`: the solver runs one iteration at a time and does not
+start one predicted (1.5x the slowest of the last five) to end after the
+limit minus a margin (5%, at least 20 ms).  If no iteration fits, the agent
+checks/calls.  Stress test on medium/500 with flop search on every hand (full
+flop trees) and a 1 s limit, 60 pairs against min-raise and random bots: 362
+decisions, slowest 0.950 s, no timeouts.
