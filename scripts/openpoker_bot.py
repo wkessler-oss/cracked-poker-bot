@@ -1,0 +1,110 @@
+"""Run the ring agent on Open Poker, or against the local mock server.
+
+    # dry run: a local mock table with baseline bots, no network beyond localhost
+    python scripts/openpoker_bot.py --mock --hands 200
+
+    # live (needs your API key; plays real hands on openpoker.ai)
+    OPENPOKER_API_KEY=... python scripts/openpoker_bot.py --hands 500 --log logs/openpoker.jsonl
+
+Blueprints: preflop files ``{preflop_dir}/n{N}_{S}bb.npz`` for the table
+sizes available, and the heads-up blueprint for postflop leaf values.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import random
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from pokerbot.multiway.agent import RingAgent  # noqa: E402
+from pokerbot.multiway.bots import EquityBot, RingCallBot, RingRandomBot  # noqa: E402
+from pokerbot.multiway.preflop import PreflopBlueprint  # noqa: E402
+from pokerbot.openpoker.client import URL, Client  # noqa: E402
+from pokerbot.openpoker.mock import MockTable, serve  # noqa: E402
+from pokerbot.openpoker.session import Session  # noqa: E402
+from pokerbot.solver.blueprint import Blueprint  # noqa: E402
+
+
+def load_agent(args) -> RingAgent:
+    preflop = {}
+    for n in range(2, 7):
+        f = Path(args.preflop_dir) / f"n{n}_{args.stack_bb}bb.npz"
+        if f.exists():
+            preflop[n] = PreflopBlueprint.load(f)
+    print(f"preflop blueprints for table sizes {sorted(preflop)}")
+    hu = Blueprint.load(Blueprint.latest(args.hu_blueprint))
+    agent = RingAgent(preflop, hu, seed=random.randrange(2**31), search_seconds=args.search_seconds)
+    print("warming up ...")
+    agent.warmup()
+    return agent
+
+
+async def run_mock(args, agent) -> None:
+    rng = random.Random(args.seed)
+    seats = [0, 1, 3, 4, 5]
+    makers = [lambda i: EquityBot(i), lambda i: RingCallBot(), lambda i: RingRandomBot(i)]
+    field = {s: makers[rng.randrange(len(makers))](rng.randrange(2**31)) for s in seats}
+    table = MockTable(field, 2, seed=rng.randrange(2**31),
+                      field_stacks={s: rng.randrange(1000, 5001) for s in seats})
+    server, port, done = await serve(table, args.hands, api_key="mock")
+    session = Session(agent, buy_in=args.buy_in, seed=rng.randrange(2**31), log=print)
+    client = Client(session, "mock", url=f"ws://127.0.0.1:{port}", max_hands=args.hands,
+                    think_seconds=args.think_seconds, log_path=args.log)
+    await client.run()
+    res = await done
+    server.close()
+    report(session, client, agent, res.remote_net)
+
+
+async def run_live(args, agent) -> None:
+    key = os.environ.get("OPENPOKER_API_KEY")
+    if not key:
+        sys.exit("set OPENPOKER_API_KEY to play on Open Poker")
+    session = Session(agent, buy_in=args.buy_in, seed=random.randrange(2**31), log=print)
+    client = Client(session, key, url=args.url, max_hands=args.hands, think_seconds=args.think_seconds,
+                    log_path=args.log)
+    try:
+        await client.run()
+    finally:
+        report(session, client, agent, None)
+
+
+def report(session, client, agent, net) -> None:
+    st = session.stats
+    d = sorted(client.decision_seconds)
+    print(f"hands {st.hands}  agent decisions {st.agent_decisions}  fallback {st.fallback_decisions}  "
+          f"broken hands {st.broken_hands} {st.reasons}  rejected {st.rejected}")
+    if d:
+        print(f"decision seconds: median {d[len(d) // 2]:.2f}  max {d[-1]:.2f}")
+    print(f"agent: preflop lost {agent.preflop_lost}  heads-up solves {agent.hu_solves}  "
+          f"equity decisions {agent.equity_decisions}  timeouts {agent.timeouts}")
+    if net is not None:
+        print(f"net chips {net:+d} over {st.hands} hands ({net / max(st.hands, 1) / 20 * 1000:+.0f} mbb/hand)")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--mock", action="store_true", help="play a local mock table instead of Open Poker")
+    p.add_argument("--hands", type=int, default=100)
+    p.add_argument("--buy-in", type=int, default=2000)
+    p.add_argument("--preflop-dir", default="checkpoints/preflop")
+    p.add_argument("--stack-bb", type=int, default=100)
+    p.add_argument("--hu-blueprint", default="checkpoints/medium500")
+    p.add_argument("--search-seconds", type=float, default=10.0, help="hard limit per solved decision")
+    p.add_argument("--think-seconds", type=float, default=40.0, help="backstop per decision (server: 45 s)")
+    p.add_argument("--url", default=URL)
+    p.add_argument("--log", default=None, help="append every message to this JSON-lines file")
+    p.add_argument("--seed", type=int, default=None)
+    args = p.parse_args()
+    if args.seed is None:
+        args.seed = random.randrange(2**31)
+    agent = load_agent(args)
+    asyncio.run(run_mock(args, agent) if args.mock else run_live(args, agent))
+
+
+if __name__ == "__main__":
+    main()
