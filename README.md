@@ -30,6 +30,7 @@ abstracted game, plus depth-limited real-time subgame solving.
 | `src/pokerbot/eval/lbr.py` | local best response (numba): exploitability lower bound in mbb/hand |
 | `src/pokerbot/search/subgame.py` | vector-form CFR+ subgame solver over 1,326-combo ranges (river) |
 | `src/pokerbot/search/river_pack.py` | every river search tree a blueprint can reach, packed for numba |
+| `src/pokerbot/search/depth_limited.py` | flop/turn subgames with blueprint leaf values (DCFR, sampled runouts) |
 | `src/pokerbot/agent/translation.py` | pseudo-harmonic action translation (Ganzfried & Sandholm 2013) |
 | `src/pokerbot/agent/blueprint_agent.py` | real-game agent: blueprint + translation, optional river search with a time budget |
 | `src/pokerbot/eval/arena.py` | `Agent` interface, masked player views, real-game duplicate matches |
@@ -111,3 +112,57 @@ help there because every such hand is all-in or folded before the river.
 River search (200 iterations) vs the plain blueprint agent, 1,000 duplicate
 pairs: +92 ± 609 mbb/hand (too few hands to resolve); 589 river solves,
 mean 0.64 s, slowest decision 1.13 s.
+
+### Depth-limited flop and turn search
+
+A flop or turn subgame is the rest of the current street, from the real
+state, with leaves where the next street starts.  At a leaf both players
+continue with the blueprint (mapped to the blueprint node with the nearest
+pot, values scaled by the pot ratio); the opponent picks, per hand, one of
+four continuations: the blueprint, or the blueprint biased 5x towards
+folding, calling or raising (Brown, Sandholm & Amos 2018).  Each iteration
+deals one random runout (Python `random`) and weights it so the leaf values
+are unbiased.  The solver is simultaneous-update DCFR; leaf evaluations run
+in parallel over the leaves, and exploitability is exact in the
+depth-limited game (every runout enumerated).  Tests check the leaf
+evaluator against a brute-force walk of the blueprint, the river case
+against the exact solver, and an all-in on the turn against hand-computed
+equity.
+
+Speed and exploitability on medium/500 (uniform ranges after a 2.5bb open
+is called; 10 threads, flop exploitability estimated on 48 runouts):
+
+| subgame | leaves | ms/iteration | exploitability (% of pot) |
+|---|---|---|---|
+| turn, first to act | 25 | 10 | 13-17% at 50 iterations, 6-7% at 100, 3-7% at 200 |
+| turn, facing a 0.6-pot bet | 3 | 2.7 | 3.1% at 62 |
+| flop, facing a 3x-pot bet | 3 | 9.3 | 7.7% at 62 |
+| flop, facing a 0.6-pot bet | 3 | 21 | 6.5% at 50, 2.0% at 200 |
+| flop, first to act | 25 | 87 | 21% at 60, 8.5% at 120 |
+
+A full flop tree is too slow for a per-decision budget of about a second,
+so by default (`flop_search="off-tree"`) the agent searches the flop only
+once the opponent has raised a size more than 10% (of the pot fraction)
+from the blueprint's, or the tree has lost the hand; the turn and river are
+always searched.  With search from the flop the agent never falls back to
+check/call after preflop.
+
+Search agent (flop when off-tree, turn, river; 1 s per solve) against the
+baselines, with the plain blueprint agent replaying the same deals
+(`scripts/arena.py checkpoints/medium500 --pairs 0 --search-bot-pairs 1000
+--search-streets 1,2,3 --search-seconds 1.0`; log in
+`checkpoints/medium500/arena_dl.log`).  1,000 duplicate pairs (3,000 for
+raise-3pot), mbb/hand:
+
+| opponent | search agent | blueprint, same deals | search - blueprint | solves flop/turn/river | slowest decision |
+|---|---|---|---|---|---|
+| raise-3pot | +6,225 ± 1,591 | +115 ± 1,382 | +6,110 ± 1,737 | 2294/133/0 | 1.26 s |
+| call-station | +4,647 ± 1,525 | +2,480 ± 899 | +2,166 ± 1,609 | 0/1908/1882 | 1.14 s |
+| all-in | +2,476 ± 1,870 | +2,476 ± 1,870 | 0 (hands end preflop) | 0/0/0 | - |
+| min-raise | +8,238 ± 2,238 | +4,270 ± 1,833 | +3,968 ± 2,336 | 1723/1361/1140 | 1.59 s |
+| raise-0.6pot | +12,861 ± 3,243 | +7,528 ± 2,342 | +5,333 ± 3,433 | 2160/965/482 | 1.35 s |
+| random | +6,943 ± 2,290 | +2,229 ± 1,605 | +4,714 ± 2,679 | 547/714/372 | 1.36 s |
+
+Mean solve 0.6-0.9 s (120-163 iterations); no check/call fallbacks.  The
+run took 4.6 hours on the laptop (single process, ~1.8 GB).  The budget is
+checked every 4 iterations, so a full flop tree can overshoot it by ~0.6 s.

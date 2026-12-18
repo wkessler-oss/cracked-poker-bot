@@ -67,11 +67,8 @@ def test_duplicate_match_is_zero_sum_for_identical_bots():
 
 # ------------------------------------------------------------ agent
 @pytest.fixture(scope="module")
-def bp(fake_cards):
-    b = Blueprint.create(TrainConfig(abstraction="small", batch=2000, discount_every=10_000,
-                                     lcfr_until=100_000, prune_after=10**9, seed=1), fake_cards)
-    b.train(iterations=100_000, parallel=False, log=lambda m: None)
-    return b
+def bp(small_blueprint):
+    return small_blueprint
 
 
 class _AbstractOnly(Agent):
@@ -151,3 +148,36 @@ def test_search_agent_in_tree_self_play(bp):
     b = BlueprintAgent(bp, seed=2)
     duplicate_match(a, b, 30, seed=5)
     assert a.solves > 0 and a.desyncs == 0
+
+
+def test_flop_turn_search_agent_plays_legal_hands(bp):
+    agent = BlueprintAgent(bp, seed=3, search_iters=6, search_streets=(1, 2, 3), flop_search="always")
+    for opp in (PotFractionBot(3.0), RandomBot(4), MinRaiseBot()):
+        duplicate_match(agent, opp, 6, seed=6)  # illegal actions would raise
+    assert agent.solves_by_street[1] > 0 and agent.solves_by_street[2] > 0
+
+
+def test_flop_search_only_off_tree(bp):
+    a = BlueprintAgent(bp, seed=1, search_iters=6, search_streets=(1, 2, 3))
+    duplicate_match(a, BlueprintAgent(bp, seed=2), 10, seed=7)
+    assert a.solves_by_street[1] == 0 and a.solves_by_street[2] > 0  # opponent stays in the tree
+    duplicate_match(a, PotFractionBot(3.0), 10, seed=7)
+    assert a.solves_by_street[1] > 0  # a 3x-pot flop bet is far from every blueprint size
+    assert a.fallbacks == 0
+
+
+def test_turn_search_respects_time_budget(bp):
+    agent = BlueprintAgent(bp, seed=1, search_iters=10_000, search_seconds=0.2,
+                           search_streets=(2, 3))
+    agent.warmup()
+    duplicate_match(agent, RandomBot(2), 10, seed=4)
+    assert agent.solves_by_street[2] > 0
+    assert agent.max_decision_seconds < 0.2 + 0.5
+
+
+def test_paired_difference_of_identical_matches_is_zero():
+    from pokerbot.eval.arena import paired_difference
+    a = duplicate_match(CallBot(), MinRaiseBot(), 20, seed=3)
+    b = duplicate_match(CallBot(), MinRaiseBot(), 20, seed=3)
+    d = paired_difference(a, b)
+    assert d.mbb_per_hand == 0 and d.ci95 == 0
