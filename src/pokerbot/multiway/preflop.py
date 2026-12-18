@@ -50,6 +50,7 @@ class PreflopAbstraction:
     sizes: tuple[tuple[float, ...], ...] = ((0.6,), (0.8,), (0.6,))
     max_raises: int = 4  # raises beyond the blinds; the last allowed raise is all-in only
     limp: bool = False  # open-limping (the small blind may always complete)
+    limp_max_raises: int = 3  # the raise cap in a pot someone (other than the small blind) limped
 
 
 def button_seat(n: int) -> int:
@@ -63,21 +64,35 @@ def preflop_actions(state: TableState, abst: PreflopAbstraction) -> list[Action]
     depth = sum(a.kind == ActionType.RAISE for _, a in state.history[PREFLOP])
     unraised = depth == 0
     p = state.to_act
+    sb = state.blind_seats()[0]
     facing_bb_only = unraised and state.to_call() > 0
-    if not facing_bb_only or abst.limp or p == state.blind_seats()[0]:
+    if not facing_bb_only or abst.limp or p == sb:
         acts.append(Action.call())  # (the small blind may always complete)
+    cap = abst.max_raises
+    if abst.limp and _limped(state, sb):
+        cap = min(cap, abst.limp_max_raises)
     b = state.raise_bounds()
-    if b is None or depth >= abst.max_raises:
+    if b is None or depth >= cap:
         return acts
     lo, hi = b
     targets = {hi}
-    if depth < abst.max_raises - 1:
+    if depth < cap - 1:
         top = state.max_bet()
         pot_after_call = state.pot + state.to_call()
         for f in abst.sizes[min(depth, len(abst.sizes) - 1)]:
             targets.add(int(min(max(round(top + f * pot_after_call), lo), hi)))
     acts.extend(Action.raise_to(t) for t in sorted(targets))
     return acts
+
+
+def _limped(state: TableState, sb: int) -> bool:
+    """Whether a player other than the small blind called the big blind before any raise."""
+    for s, a in state.history[PREFLOP]:
+        if a.kind == ActionType.RAISE:
+            return False
+        if a.kind == ActionType.CALL and s != sb:
+            return True
+    return False
 
 
 @dataclass
@@ -262,10 +277,12 @@ class PreflopConfig:
     lcfr_until: int = 40_000_000
     sizes: tuple = PreflopAbstraction().sizes
     max_raises: int = PreflopAbstraction().max_raises
-    limp: bool = PreflopAbstraction().limp
+    limp: bool = True  # open-limps, so the tree can follow limping opponents
+    limp_max_raises: int = PreflopAbstraction().limp_max_raises
 
     def abstraction(self) -> PreflopAbstraction:
-        return PreflopAbstraction(tuple(tuple(s) for s in self.sizes), self.max_raises, self.limp)
+        return PreflopAbstraction(tuple(tuple(s) for s in self.sizes), self.max_raises, self.limp,
+                                  self.limp_max_raises)
 
 
 @dataclass
