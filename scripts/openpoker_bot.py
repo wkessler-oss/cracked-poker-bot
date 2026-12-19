@@ -68,11 +68,36 @@ async def run_live(args, agent) -> None:
     rules = load_rules(args.rules_file)
     session = Session(agent, buy_in=args.buy_in, seed=random.randrange(2**31), log=print, rules=rules)
     client = Client(session, key, url=args.url, max_hands=args.hands, think_seconds=args.think_seconds,
-                    log_path=args.log, api=API, on_rules=lambda r: save_rules(args.rules_file, r))
+                    log_path=args.log, api=API, on_rules=lambda r: save_rules(args.rules_file, r),
+                    on_message=opponent_updater(args.opponents_db, rules))
     try:
         await client.run()
     finally:
         report(session, client, agent, None)
+
+
+def opponent_updater(db_path: str, rules: dict | None):
+    """A message hook that keeps the opponent store current, hand by hand."""
+    from pokerbot.openpoker.records import HandRecorder
+    from pokerbot.opponents.store import OpponentStore
+
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    store = OpponentStore(db_path)
+    recorder = HandRecorder(rules)
+    state = {"me": None}
+
+    def hook(direction: str, msg: dict) -> None:
+        if direction == "out":
+            recorder.sent(msg)
+            return
+        if msg.get("type") == "connected":
+            store.exclude.add(msg.get("name"))  # never model ourselves
+        recorder.handle(msg)
+        if recorder.records:
+            store.add_records(recorder.records)
+            recorder.records.clear()
+
+    return hook
 
 
 def load_rules(path: str) -> dict | None:
@@ -118,6 +143,7 @@ def main() -> None:
     p.add_argument("--hu-blueprint", default="checkpoints/medium500")
     p.add_argument("--search-seconds", type=float, default=4.0,
                    help="hard limit per solved decision (keep the slowest decision under 5 s)")
+    p.add_argument("--opponents-db", default="logs/opponents.db", help="opponent store, updated every hand")
     p.add_argument("--rules-file", default="logs/openpoker_rules.json",
                    help="table rules settled from live play, loaded at start and updated when they change")
     p.add_argument("--think-seconds", type=float, default=40.0, help="backstop per decision (server: 45 s)")

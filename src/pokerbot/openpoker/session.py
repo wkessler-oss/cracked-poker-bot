@@ -77,6 +77,7 @@ class Session:
         self.my_seat: int | None = None
         self.table_id: str | None = None
         self.last_table_seq = -1
+        self._seq_table: str | None = None  # the table last_table_seq belongs to
         self.hand_id: str | None = None
         self.state: TableState | None = None
         self.dense: list[int] = []  # dense seat -> table seat
@@ -110,10 +111,17 @@ class Session:
         """Returns (messages to send now, a turn to decide or None)."""
         t = msg.get("type")
         seq = msg.get("table_seq")
+        tid = msg.get("table_id")
+        if tid is not None and tid != self._seq_table:  # each table numbers its own messages
+            self._seq_table, self.last_table_seq = tid, -1
         if isinstance(seq, int) and msg.get("stream") == "event":
             if seq <= self.last_table_seq and t not in ("your_turn", "hole_cards", "action_ack"):
                 return [], None  # already seen (a replay)
             self.last_table_seq = max(self.last_table_seq, seq)
+        hid = msg.get("hand_id")
+        if (self.hand_id is not None and hid is not None and hid != self.hand_id and t != "hand_start"
+                and t in ("player_action", "community_cards", "hand_result", "your_turn")):
+            self._abandon_hand()  # we missed the end of our hand (restart, table change)
         if self.hand_id is not None:
             self.history.append(msg)
         handler = getattr(self, f"_on_{t}", None)
@@ -131,6 +139,8 @@ class Session:
         return self.hello(), None
 
     def _on_table_joined(self, msg):
+        if self.hand_id is not None:
+            self._abandon_hand()
         self.table_id = msg.get("table_id")
         self.my_seat = msg.get("seat")
         self.roster = {p["seat"]: {"name": p.get("name"), "stack": p.get("stack", 0)}
@@ -259,6 +269,13 @@ class Session:
         hero = msg.get("hero") or {}
         if hero.get("seat") is not None:
             self.my_seat = hero["seat"]
+        if not self._replaying and (msg.get("street") == "idle" or msg.get("_resync")) and msg.get("seats"):
+            # Between hands (and after a resync) the snapshot is the full roster with
+            # next-hand stacks; it covers seats we never saw join (e.g. after a restart).
+            roster = {x["seat"]: {"name": x.get("name"), "stack": x.get("stack", 0)} for x in msg["seats"]
+                      if x.get("name") and x.get("status") not in ("empty", "sitting_out")}
+            if msg.get("street") == "idle" or self.hand_id is None:
+                self.roster = roster
         live = msg.get("street") in STREETS and msg.get("hand_id") == self.hand_id and self.hand_id is not None
         if live and not self._replaying:
             if hero.get("hole_cards"):
@@ -543,6 +560,11 @@ class Session:
         if act[0] == "raise":
             m["amount"] = act[1]
         return m
+
+    def _abandon_hand(self) -> None:
+        """Drop an unfinished hand (not a replica break: we never saw its end)."""
+        self.notes.append({"type": "hand_abandoned", "hand_id": self.hand_id})
+        self._finish_hand()
 
     def _finish_hand(self) -> None:
         self.hand_id = None
