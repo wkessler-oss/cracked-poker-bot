@@ -26,7 +26,7 @@ PROFILES = {  # stat: (low, high) true rate
     "calling_station": {"vpip": (0.40, 1.0), "pfr": (0.0, 0.10), "aggression": (0.0, 0.18),
                         "fold_to_cbet": (0.0, 0.35), "wtsd": (0.35, 1.0)},
     "rock":            {"vpip": (0.0, 0.20), "pfr": (0.04, 0.16), "aggression": (0.20, 0.50),
-                        "fold_to_cbet": (0.45, 0.85), "wtsd": (0.10, 0.32)},
+                        "fold_to_cbet": (0.45, 0.85), "wtsd": (0.10, 0.50)},  # tight ranges reach showdown
     "gambler":         {"vpip": (0.40, 1.0), "pfr": (0.22, 1.0), "aggression": (0.40, 1.0),
                         "fold_to_cbet": (0.0, 0.40), "wtsd": (0.25, 1.0)},  # WTSD depends on the table
     "bluffer":         {"vpip": (0.25, 0.50), "pfr": (0.18, 0.40), "aggression": (0.50, 1.0),

@@ -1,0 +1,100 @@
+"""Scoreboard: the ring agent's bb/100 against each kind of field.
+
+    python scripts/scoreboard.py --deals 200                      # every field
+    python scripts/scoreboard.py --fields templates,self --deals 300
+    python scripts/scoreboard.py --fields templates --option multiway_reads   # paired A/B
+
+Fields (5 opponents; the agent plays every seat of every deal, see arena.py):
+
+* one per template replica (``shark``, ``rock``, ``gambler``, ``bluffer``,
+  ``gto_lite``, ``calling_station``, ``llmish``): five copies of it;
+* ``templates``: the template-heavy field, 5 drawn per deal from all seven;
+* ``self``: five copies of our own agent (the safety check);
+* ``equity``, ``shove``, ``mixed``: the earlier baselines.
+
+Each line is bb/100 with a 95% interval over deals.  With ``--option`` the
+agent is run with that RingAgent flag off and on against the same deals and
+freshly seeded fields, and the paired difference on - off is printed too.
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import random
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from pokerbot.multiway.agent import RingAgent  # noqa: E402
+from pokerbot.multiway.arena import ring_match  # noqa: E402
+from pokerbot.multiway.bots import EquityBot, RingCallBot, RingRaiseBot, RingRandomBot, ShoveBot  # noqa: E402
+from pokerbot.multiway.preflop import PreflopBlueprint  # noqa: E402
+from pokerbot.multiway.templates import TEMPLATES, template_field  # noqa: E402
+from pokerbot.solver.blueprint import Blueprint  # noqa: E402
+
+BASELINES = ("equity", "shove", "mixed")
+
+
+def make_field(name: str, seed: int, pf=None, hu=None, search: float = 0.3):
+    """(agents, pick) for a field name; bots are seeded from ``seed``."""
+    rng = random.Random(f"field-{name}-{seed}")
+    s = lambda: rng.randrange(2**31)
+    if name in TEMPLATES:
+        return template_field([name] * 5, seed=s()), None
+    if name == "templates":
+        return template_field(list(TEMPLATES), seed=s()), 5
+    if name == "self":
+        return [RingAgent(pf, hu, seed=s(), search_seconds=search) for _ in range(5)], None
+    if name == "equity":
+        return [EquityBot(s()) for _ in range(5)], None
+    if name == "shove":
+        return [ShoveBot(s()), ShoveBot(s()), RingCallBot(), EquityBot(s()), ShoveBot(s())], None
+    if name == "mixed":
+        return [EquityBot(s()), RingCallBot(), RingRandomBot(s()), RingRaiseBot(0.7), EquityBot(s())], None
+    raise ValueError(f"unknown field {name!r}")
+
+
+def bb100(per_deal, bb: int = 20) -> np.ndarray:
+    return per_deal / bb * 100
+
+
+def ci95(x: np.ndarray) -> float:
+    return 1.96 * x.std(ddof=1) / math.sqrt(len(x)) if len(x) > 1 else float("inf")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--fields", default=",".join([*TEMPLATES, "templates", *BASELINES, "self"]))
+    p.add_argument("--deals", type=int, default=200)
+    p.add_argument("--option", default=None, help="a RingAgent bool flag to A/B (off vs on)")
+    p.add_argument("--search-seconds", type=float, default=0.3)
+    p.add_argument("--seed", type=int, default=7)
+    args = p.parse_args()
+    hu = Blueprint.load(Blueprint.latest("checkpoints/medium500"))
+    pf = {n: PreflopBlueprint.load(f"checkpoints/preflop/n{n}_100bb.npz") for n in range(2, 7)}
+    arms = (False, True) if args.option else (None,)
+    print(f"{args.deals} deals x 6 seats per field, search {args.search_seconds}s"
+          + (f", A/B on {args.option}" if args.option else ""), flush=True)
+    for name in args.fields.split(","):
+        t0 = time.time()
+        res = {}
+        for on in arms:
+            kw = {} if on is None else {args.option: on}
+            agent = RingAgent(pf, hu, seed=1, search_seconds=args.search_seconds, **kw)
+            agent.warmup()
+            agents, pick = make_field(name, args.seed, pf, hu, args.search_seconds)
+            res[on] = bb100(ring_match(agent, agents, args.deals, seed=args.seed, pick=pick).per_deal)
+        line = "  ".join(f"{'' if on is None else ('on ' if on else 'off')}{x.mean():+8.1f} ± {ci95(x):6.1f}"
+                         for on, x in res.items())
+        if args.option:
+            d = res[True] - res[False]
+            line += f"   on-off {d.mean():+8.1f} ± {ci95(d):6.1f}"
+        print(f"{name:16s} {line}  bb/100  ({time.time() - t0:.0f}s)", flush=True)
+
+
+if __name__ == "__main__":
+    main()
