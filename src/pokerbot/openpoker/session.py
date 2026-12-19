@@ -152,25 +152,43 @@ class Session:
 
     def _on_hand_start(self, msg):
         if not self._replaying:
-            self._finish_hand()
-            self.hand_id = msg.get("hand_id")
-            self.history = [msg]
-            self.hand_roster = {k: dict(v) for k, v in self.roster.items()}
-            self.stats.hands += 1
-            self.agent_ready, self.agent_off = False, False
-            self.hole, self.board = None, []
-        if msg.get("seat") is not None:
-            self.my_seat = msg["seat"]
+            if msg.get("hand_id") is not None and msg.get("hand_id") == self.hand_id:
+                # A resync replays every dealt seat's own hand_start and then a full one
+                # listing the players: the same hand in more detail, usable until the
+                # first action (handle() has already added msg to the history).
+                if any(m.get("type") == "player_action" for m in self.history):
+                    return
+            else:
+                self._finish_hand()
+                self.hand_id = msg.get("hand_id")
+                self.history = [msg]
+                self.hand_roster = {k: dict(v) for k, v in self.roster.items()}
+                self.stats.hands += 1
+                self.agent_ready, self.agent_off = False, False
+                self.hole, self.board = None, []
+        starts = [m for m in self.history if m.get("type") == "hand_start"]
+        if msg.get("seat") is not None and not msg.get("_replayed"):
+            self.my_seat = msg["seat"]  # a replayed hand_start may be another seat's
         self.broken, self.pending = False, None
-        blinds = msg.get("blinds") or {}
+        blinds = next((m["blinds"] for m in starts if m.get("blinds")), None) or {}
         config = TableConfig(blinds.get("small_blind", 10), blinds.get("big_blind", 20))
         dealer = msg.get("dealer_seat")
+        full = next((m for m in starts if m.get("players")), None)
+        if full is not None:  # exactly who was dealt in, with their stacks before the blinds
+            self.hand_roster = {p["seat"]: {"name": p.get("name"), "stack": p.get("stack", 0)}
+                                for p in full["players"]}
         roster = self.hand_roster
         seats = sorted(s for s, p in roster.items() if p.get("stack", 0) > 0)
-        if self.my_seat is not None and self.my_seat not in seats:
+        replayed = {m["seat"] for m in starts if m.get("_replayed") and m.get("seat") is not None}
+        dealt_us = any(m.get("seat") is not None and not m.get("_replayed") for m in starts)
+        if full is None and replayed:
+            seats = sorted(s for s in seats if s in replayed)  # each dealt seat got its own hand_start
+        elif full is None and dealt_us and self.my_seat is not None and self.my_seat not in seats:
             seats = sorted(seats + [self.my_seat])
         self.state = None
         if dealer not in seats or not 2 <= len(seats) <= 6:
+            if msg.get("_replayed") and full is None:
+                return None  # more of this hand's replayed starts (or the full one) follow
             return self._break(f"dealer {dealer} or seats {seats} not usable", rules=False)
         # Dense seat d sits at order[d]; dense seat 0 is the button of the engine.
         order = seat_order(seats, dealer, self.rules)
@@ -301,6 +319,8 @@ class Session:
     def _on_resync_response(self, msg):
         out, req = [], None
         for ev in sorted(msg.get("replayed_events", []), key=lambda e: e.get("table_seq", 0)):
+            if ev.get("type") == "hand_start":
+                ev = {**ev, "_replayed": True}
             o, r = self.handle(ev)
             out += o
             req = r or req
