@@ -45,7 +45,7 @@ class MockTable:
                  buy_in: int = 2000, config: TableConfig = TableConfig(10, 20),
                  echo_own: bool = True, send_delta: bool = True, action_timeout: float = 45.0,
                  field_stacks: dict[int, int] | None = None, rules: dict | None = None,
-                 amount_mode: str = "delta"):
+                 amount_mode: str = "to_total", snapshots: bool = True):
         self.agents = dict(field_agents)
         self.remote = remote_seat
         self.rng = random.Random(seed)
@@ -53,7 +53,8 @@ class MockTable:
         self.buy_in = buy_in
         self.echo_own, self.send_delta = echo_own, send_delta
         self.rules = dict(DEFAULT_RULES, **(rules or {}))
-        self.amount_mode = amount_mode  # "delta": chips added; "to_total": street total after the action
+        self.amount_mode = amount_mode  # raise amount: "to_total" (live) or "delta" (chips added)
+        self.snapshots = snapshots
         self.action_timeout = action_timeout
         self.stacks = {s: (field_stacks or {}).get(s, buy_in) for s in self.agents}
         self.stacks[remote_seat] = buy_in
@@ -97,6 +98,7 @@ class MockTable:
         for d, x in enumerate(order):
             if x in self.agents:
                 self.agents[x].new_hand(d, n, 0)
+        await self._snapshot(send, s, order, hand_id)
         street = 0
         while not s.finished:
             d = s.to_act
@@ -109,13 +111,24 @@ class MockTable:
             s.apply(a)
             delta = rem_before - s.remaining(d)
             if d != me or self.echo_own:
+                # As the live server reports it (logs of 2026-12-19): ``street`` is the
+                # street after the action ("showdown" once the hand is over), raises
+                # carry the street total, calls no amount, and an all-in reports a
+                # zero contribution with the stack and pot from before it.
+                allin = kind == "all_in"
+                if kind == "raise":
+                    amount = street_bet_before + delta if self.amount_mode == "to_total" else delta
+                else:
+                    amount = None
                 msg = {"type": "player_action", "seat": order[d], "name": f"p{order[d]}", "action": kind,
-                       "amount": None if kind in ("fold", "check") else
-                       (delta if self.amount_mode == "delta" else street_bet_before + delta),
-                       "street": STREET_NAMES[street], "stack": s.remaining(d), "pot": s.pot}
+                       "amount": amount, "amount_mode": "to_total" if kind in ("raise", "all_in") else "incremental",
+                       "street": "showdown" if s.finished else STREET_NAMES[min(s.street, 3)],
+                       "stack": rem_before if allin else s.remaining(d), "pot": pot_before if allin else s.pot}
                 if self.send_delta:
-                    msg.update(contribution_delta=delta, pot_before=pot_before, pot_after=s.pot)
+                    msg.update(contribution_delta=0 if allin else delta, pot_before=pot_before,
+                               pot_after=pot_before if allin else s.pot)
                 await send(self._envelope(msg, hand_id))
+            await self._snapshot(send, s, order, hand_id)
             while street < min(s.street, 3) and not (s.finished and len(s.in_hand()) == 1):
                 street += 1
                 new = s.board[:3] if street == 1 else s.board[street + 1 : street + 2]
@@ -144,6 +157,21 @@ class MockTable:
             seats = sorted(seats + [self.dealer])
         clockwise = seat_order(seats, self.dealer, dict(self.rules, heads_up_dealer_posts_sb=True))
         self.dealer = clockwise[1]  # the button moves clockwise
+
+    async def _snapshot(self, send, s: TableState, order, hand_id: str) -> None:
+        """The table_state the live server sends after every action."""
+        if not self.snapshots:
+            return
+        msg = {"type": "table_state", "street": "showdown" if s.finished else STREET_NAMES[min(s.street, 3)],
+               "dealer_seat": self.dealer, "small_blind": self.config.small_blind,
+               "big_blind": self.config.big_blind, "pot": s.pot,
+               "board": [card_to_str(c) for c in s.visible_board()] if not s.finished else [],
+               "seats": [{"seat": x, "name": f"p{x}", "stack": s.remaining(d), "bet": s.street_bet[d],
+                          "status": "active", "in_hand": True, "folded": s.folded[d]} for d, x in enumerate(order)],
+               "hand_id": hand_id, "stream": "state", "table_id": "t-mock"}
+        if not s.finished:
+            msg["actor_seat"] = order[s.to_act]
+        await send(msg)
 
     @staticmethod
     def _wire_name(s: TableState, a: Action) -> str:

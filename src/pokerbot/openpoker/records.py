@@ -115,8 +115,9 @@ class HandRecorder(Session):
                 self._raises += 1
             amt = msg.get("amount")
             if isinstance(amt, int) and msg.get("action") not in ("fold", "check"):
-                key = "added" if amt == added else "street_total" if amt == sb + added else "other"
-                self.summary.amount_matches[key] += 1
+                if sb > 0:  # with nothing in yet, chips added and street total coincide
+                    key = "added" if amt == added else "street_total" if amt == sb + added else "other"
+                    self.summary.amount_matches[key] += 1
         self.cur["actions"].append(rec)
 
     def _on_hand_result(self, msg):
