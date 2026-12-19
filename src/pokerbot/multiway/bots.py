@@ -133,3 +133,38 @@ class EquityBot(TableAgent):
         if to_call == 0:
             return Action.call()
         return Action.call() if call_limit >= to_call else Action.fold()
+
+
+class ShoveBot(TableAgent):
+    """A loose-passive player that moves all-in after the flop with strong
+    hands (modelled on an opponent seen live, who shoved 20x pot on the
+    river): preflop it calls up to ``call_bb`` big blinds; after the flop it
+    shoves with equity (vs a random hand, over the runouts) of at least
+    ``shove_at``, calls bets with at least ``call_at``, and otherwise
+    checks/folds, except that it bluff-shoves with probability ``bluff``.
+    """
+
+    name = "shover"
+
+    def __init__(self, seed: int = 0, shove_at: float = 0.85, call_at: float = 0.6,
+                 bluff: float = 0.04, call_bb: float = 5.0):
+        self.rng = random.Random(seed)
+        self.shove_at, self.call_at, self.bluff, self.call_bb = shove_at, call_at, bluff, call_bb
+
+    def act(self, view: TableState) -> Action:
+        from ..abstraction.isomorphism import hole_index
+        from .strength import board_strength
+
+        to_call = view.to_call()
+        if view.street == PREFLOP:
+            if to_call <= self.call_bb * view.config.big_blind:
+                return Action.call()
+            return Action.fold() if view.can_fold() else Action.call()
+        hole = view.hole[self.seat]
+        ehs = board_strength(tuple(view.visible_board()))[hole_index(*hole)]
+        b = view.raise_bounds()
+        if b is not None and (ehs >= self.shove_at or self.rng.random() < self.bluff):
+            return Action.raise_to(b[1])
+        if to_call == 0 or ehs >= self.call_at:
+            return Action.call()
+        return Action.fold()
