@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from ..cards import card_to_str
 from ..game import ActionType
 from ..multiway.arena import TableAgent
-from .session import STREETS, Session
+from .session import Session
 
 POSITIONS = {2: ["BTN", "BB"], 3: ["BTN", "SB", "BB"], 4: ["BTN", "SB", "BB", "CO"],
              5: ["BTN", "SB", "BB", "UTG", "CO"], 6: ["BTN", "SB", "BB", "UTG", "HJ", "CO"]}
@@ -43,6 +43,7 @@ class LogSummary:
     rule_changes: list = field(default_factory=list)
     amount_matches: dict = field(default_factory=lambda: {"added": 0, "street_total": 0, "other": 0})
     season: list = field(default_factory=list)
+    incomplete: int = 0  # hands whose end we never saw (restarts)
 
 
 class HandRecorder(Session):
@@ -101,7 +102,8 @@ class HandRecorder(Session):
         super()._on_player_action(msg)
         if self._replaying or self.cur is None:
             return
-        rec = {"street": STREETS.get(msg.get("street"), None), "seat": msg.get("seat"), "name": msg.get("name"),
+        # The server labels an action with the street *after* it; the replica knows the real one.
+        rec = {"street": before[5] if before is not None else None, "seat": msg.get("seat"), "name": msg.get("name"),
                "action": msg.get("action"), "amount": msg.get("amount"), "stack": msg.get("stack"),
                "pot": msg.get("pot")}
         if before is not None and not self.broken:
@@ -145,6 +147,14 @@ class HandRecorder(Session):
             self.summary.broken += 1
             key = why.split(":")[0].split(" ")[0]
             self.summary.reasons[key] = self.summary.reasons.get(key, 0) + 1
+
+    def _abandon_hand(self) -> None:
+        if self.cur is not None:
+            self.cur["replica_ok"] = False  # incomplete: keep the raw record, not the stats
+            self.cur["incomplete"] = True
+            self.summary.incomplete += 1
+        super()._abandon_hand()
+        self._close()
 
     def _close(self) -> None:
         if self.cur is not None:

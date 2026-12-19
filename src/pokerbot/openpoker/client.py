@@ -44,7 +44,7 @@ class Client:
     def __init__(self, session: Session, api_key: str, *, url: str = URL, think_seconds: float = 40.0,
                  max_hands: int | None = None, log_path: str | None = None, log=print,
                  min_send_interval: float = 0.07, api: str | None = None,
-                 season_every: float = 1800.0, on_rules=None):
+                 season_every: float = 1800.0, on_rules=None, on_message=None):
         if not api_key:
             raise ValueError("an API key is required")
         self.session = session
@@ -61,6 +61,7 @@ class Client:
         self._last_season = -1e18
         self.season_snapshots: list[dict] = []
         self.on_rules = on_rules  # called with the session's rules when they change
+        self.on_message = on_message  # called with (direction, message) for every message, e.g. a recorder
 
     async def season_snapshot(self) -> None:
         """Log /season/me (at most every ``season_every`` seconds); never fails the session."""
@@ -99,6 +100,11 @@ class Client:
         self.session.notes.clear()
 
     def _record(self, direction: str, msg: dict) -> None:
+        if self.on_message is not None and direction in ("in", "out"):
+            try:
+                self.on_message(direction, msg)
+            except Exception as e:  # a model update must never stop play
+                self.log(f"message hook failed: {e!r}")
         if self.log_file:
             self.log_file.write(json.dumps({"t": time.time(), "dir": direction, "msg": msg}) + "\n")
             self.log_file.flush()

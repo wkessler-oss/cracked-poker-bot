@@ -221,3 +221,19 @@ def test_busted_rejoins_instead_of_rebuying():
     assert out[0]["type"] == "join_lobby"
     out, _ = s.handle({"type": "error", "code": "cannot_rebuy", "message": "you still have chips"})
     assert out == [{"type": "join_lobby", "buy_in": 2000}]
+
+
+def test_a_new_table_restarts_the_sequence_numbers():
+    """Live 2026-12-19: after moving tables, the new table's table_seq values
+    were lower than the old table's; they must not be dropped as replays."""
+    s = Session(RingCallBot())
+    s.handle({"type": "table_joined", "table_id": "A", "seat": 1,
+              "players": [{"seat": 0, "name": "x", "stack": 2000}, {"seat": 1, "name": "me", "stack": 2000}]})
+    s.handle({"type": "hand_start", "table_id": "A", "table_seq": 5000, "stream": "event", "hand_id": "h1",
+              "seat": 1, "dealer_seat": 0, "blinds": {"small_blind": 10, "big_blind": 20}})
+    s.handle({"type": "busted", "options": ["rebuy", "leave"]})
+    s.handle({"type": "table_joined", "table_id": "B", "seat": 3, "table_seq": 40, "stream": "event",
+              "players": [{"seat": 2, "name": "y", "stack": 2000}, {"seat": 3, "name": "me", "stack": 2000}]})
+    s.handle({"type": "hand_start", "table_id": "B", "table_seq": 41, "stream": "event", "hand_id": "h2",
+              "seat": 3, "dealer_seat": 2, "blinds": {"small_blind": 10, "big_blind": 20}})
+    assert s.hand_id == "h2" and s.state is not None and s.table_id == "B"
