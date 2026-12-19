@@ -235,3 +235,39 @@ real hands with the table engine for tests and dry runs:
 
     .venv/bin/python scripts/openpoker_bot.py --mock --hands 200 --search-seconds 2
     OPENPOKER_API_KEY=... .venv/bin/python scripts/openpoker_bot.py --hands 500 --log logs/op.jsonl
+
+**Opponent models** (`opponents/`).  An SQLite store keyed by player name,
+updated from every observed hand: VPIP, PFR, 3-bet, open-limp,
+fold-to-steal, c-bet and fold-to-c-bet and aggression by street, WTSD/W$SD,
+bet-size histogram and shown hands with their lines.  Rates are shrunk
+toward the population (beta-binomial, weight 20); `archetype.py` gives a
+posterior over the six Open Poker templates plus "unknown".
+
+    .venv/bin/python scripts/opponents.py logs/op_recon.jsonl --db logs/opponents.db
+
+**Test field and scoreboard.**  `multiway/templates.py` holds local
+replicas of the six templates (The Shark, The Rock, The Gambler, The
+Bluffer, GTO Lite, Calling Station) and an LLM-ish bot.  The platform
+publishes no template parameters, so these are our reading of the names, to
+be refitted to live stats.  `scripts/scoreboard.py` plays the agent in every
+seat of each deal against each field (`--option FLAG` for a paired A/B):
+
+    .venv/bin/python scripts/scoreboard.py --deals 1000
+
+Baseline (search 0.3 s, 100bb, bb/100 with 95% interval; 1,000 deals x 6
+seats, 200 for the self field):
+
+| field (5 opponents) | bb/100 |
+|---|---|
+| The Shark x5 | +18 ± 44 |
+| The Rock x5 | −12 ± 30 |
+| The Gambler x5 | +139 ± 72 |
+| The Bluffer x5 | +68 ± 40 |
+| GTO Lite x5 | +81 ± 38 |
+| Calling Station x5 | +398 ± 89 |
+| LLM-ish x5 | +169 ± 67 |
+| templates (5 of the 7 per deal) | +161 ± 57 |
+| equity-rule bots | −4 ± 23 |
+| shove bots | +390 ± 96 |
+| mixed baselines | +285 ± 109 |
+| own agent x5 (safety check) | −75 ± 126 |
