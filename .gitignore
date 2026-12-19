@@ -3,7 +3,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 checkpoints/
-data/
+/data/
 *.egg-info/
 *.log
 logs/
