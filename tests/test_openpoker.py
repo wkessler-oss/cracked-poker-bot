@@ -205,3 +205,19 @@ def test_live_log_replays_without_breaks():
     assert rec.summary.rule_changes == []  # the default guesses held
     allins = [a for r in rec.records for a in r["actions"] if a["action"] == "all_in"]
     assert allins and all(a.get("added", 0) > 0 for a in allins)
+
+
+def test_busted_rejoins_instead_of_rebuying():
+    """Live 2026-12-19: after busting with 3,000 off the table the server
+    refused a rebuy ("cannot_rebuy"); the session must queue again."""
+    s = Session(RingCallBot())
+    out, _ = s.handle({"type": "busted", "options": ["rebuy", "leave"]})
+    assert out == [{"type": "join_lobby", "buy_in": 2000}]
+    out, _ = s.handle({"type": "error", "code": "insufficient_funds", "message": "Balance too low"})
+    assert out == [{"type": "join_lobby", "buy_in": 1000}]
+    out, _ = s.handle({"type": "error", "code": "insufficient_funds", "message": "Balance too low"})
+    assert out == [{"type": "rebuy", "amount": 0}]
+    out, _ = s.handle({"type": "rebuy_confirmed", "new_stack": 0})
+    assert out[0]["type"] == "join_lobby"
+    out, _ = s.handle({"type": "error", "code": "cannot_rebuy", "message": "you still have chips"})
+    assert out == [{"type": "join_lobby", "buy_in": 2000}]

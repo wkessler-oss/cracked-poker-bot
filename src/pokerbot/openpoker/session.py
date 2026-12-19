@@ -40,6 +40,7 @@ from ..multiway.equity import equity
 from ..multiway.table import TableConfig, TableState
 
 STREETS = {"preflop": 0, "flop": 1, "turn": 2, "river": 3}
+MIN_BUY_IN = 1000
 
 
 @dataclass
@@ -138,9 +139,6 @@ class Session:
 
     def _on_player_joined(self, msg):
         self.roster[msg["seat"]] = {"name": msg.get("name"), "stack": msg.get("stack", 0)}
-
-    def _on_player_left(self, msg):
-        self.roster.pop(msg.get("seat"), None)
 
     def _on_hand_start(self, msg):
         if not self._replaying:
@@ -325,11 +323,28 @@ class Session:
         return [{"type": "join_lobby", "buy_in": self.buy_in}], None
 
     def _on_busted(self, msg):
-        if "rebuy" in (msg.get("options") or []):
-            return [{"type": "rebuy", "amount": 0}], None
+        # A rebuy is refused while the off-table balance covers the minimum
+        # buy-in (live: "cannot_rebuy"), so first try to sit down again.
+        self._finish_hand()
+        self.table_id, self.roster = None, {}
+        self._join_buy_in = self.buy_in
+        return [{"type": "join_lobby", "buy_in": self.buy_in}], None
+
+    def _on_player_left(self, msg):
+        if msg.get("seat") == self.my_seat and msg.get("reason") == "busted":
+            self.table_id = None
+        self.roster.pop(msg.get("seat"), None)
 
     def _on_error(self, msg):
         self.log(f"server error: {msg}")
+        code = msg.get("code")
+        if code == "insufficient_funds" and getattr(self, "_join_buy_in", self.buy_in) > MIN_BUY_IN:
+            self._join_buy_in = MIN_BUY_IN  # sit down with what the balance allows
+            return [{"type": "join_lobby", "buy_in": MIN_BUY_IN}], None
+        if code in ("insufficient_funds", "insufficient_season_chips"):
+            return [{"type": "rebuy", "amount": 0}], None  # balance below the minimum: rebuy, then join
+        if code == "cannot_rebuy":
+            return [{"type": "join_lobby", "buy_in": self.buy_in}], None
 
     # ------------------------------------------------------------ checks
     def _break(self, why: str, rules: bool = True):
