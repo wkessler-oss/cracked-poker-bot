@@ -64,20 +64,29 @@ class HandRecorder(Session):
             self.history.append({"type": "_sent", "action": wire[0], "amount": wire[1]})
 
     def _on_hand_start(self, msg):
-        if not self._replaying:
+        # A resync replays several hand_starts for one hand (see Session): the
+        # record is rebuilt from the latest until the first action, counted once.
+        same = (not self._replaying and self.cur is not None and msg.get("hand_id") is not None
+                and msg.get("hand_id") == self.cur["hand_id"])
+        if same and self.cur["actions"]:
+            return super()._on_hand_start(msg)
+        if not self._replaying and not same:
             self._close()
         super()._on_hand_start(msg)
         if self._replaying:
             return
-        self.summary.hands += 1
-        n = len(self.dense)
+        if not same:
+            self.summary.hands += 1
+        dense = self.dense if self.state is not None else []
+        n = len(dense)
         pos = POSITIONS.get(n, [])
         self.cur = {"hand_id": self.hand_id, "table_id": self.table_id, "dealer": msg.get("dealer_seat"),
-                    "hero_seat": self.my_seat, "hero_cards": None, "board": [],
+                    "hero_seat": self.my_seat if self.my_seat in dense else None,  # None: not dealt in
+                    "hero_cards": None, "board": [],
                     "players": [{"seat": s, "name": self.hand_roster.get(s, {}).get("name"),
                                  "stack": self.hand_roster.get(s, {}).get("stack"),
                                  "position": pos[d] if d < len(pos) else None}
-                                for d, s in enumerate(self.dense)],
+                                for d, s in enumerate(dense)],
                     "actions": [], "shown": {}, "net": {}, "replica_ok": True}
         self._raises, self._street = 0, 0
 

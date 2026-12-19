@@ -207,6 +207,24 @@ def test_live_log_replays_without_breaks():
     assert allins and all(a.get("added", 0) > 0 for a in allins)
 
 
+def test_resync_into_a_hand_we_were_not_dealt():
+    """Live 2026-12-19: after a disconnect the resync replayed every dealt seat's
+    own hand_start plus a full one listing the players; we were dealt out of the
+    hand under way.  The replica must leave us out (it once expected us to act)
+    and count each hand once."""
+    from pathlib import Path
+    from pokerbot.openpoker.records import parse_log
+
+    path = Path(__file__).parent / "data" / "openpoker_resync_dealt_out.jsonl"
+    with open(path) as f:
+        rec = parse_log(f)
+    assert rec.summary.broken == 0, rec.summary.reasons
+    assert [r["hand_id"][:8] for r in rec.records] == ["fe962209", "143cdf98", "3db0e192"]
+    last = rec.records[-1]
+    assert last["hero_seat"] is None and sorted(p["seat"] for p in last["players"]) == [0, 1, 2, 3, 5]
+    assert rec.records[1]["hero_seat"] == 4  # dealt in (while disconnected) the hand before
+
+
 def test_busted_rejoins_instead_of_rebuying():
     """Live 2026-12-19: after busting with 3,000 off the table the server
     refused a rebuy ("cannot_rebuy"); the session must queue again."""
