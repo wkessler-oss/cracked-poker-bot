@@ -37,6 +37,8 @@ from pokerbot.multiway.arena import ring_match  # noqa: E402
 from pokerbot.multiway.bots import EquityBot, RingCallBot, RingRaiseBot, RingRandomBot, ShoveBot  # noqa: E402
 from pokerbot.multiway.preflop import PreflopBlueprint  # noqa: E402
 from pokerbot.multiway.templates import TEMPLATES, template_field  # noqa: E402
+from pokerbot.opponents.model import PreflopModel, StoreFeeder  # noqa: E402
+from pokerbot.opponents.store import OpponentStore  # noqa: E402
 from pokerbot.solver.blueprint import Blueprint  # noqa: E402
 
 BASELINES = ("equity", "shove", "mixed")
@@ -53,12 +55,16 @@ def make_field(name: str, seed: int, pf=None, hu=None, search: float = 0.3):
     if name == "self":
         return [RingAgent(pf, hu, seed=s(), search_seconds=search) for _ in range(5)], None
     if name == "equity":
-        return [EquityBot(s()) for _ in range(5)], None
-    if name == "shove":
-        return [ShoveBot(s()), ShoveBot(s()), RingCallBot(), EquityBot(s()), ShoveBot(s())], None
-    if name == "mixed":
-        return [EquityBot(s()), RingCallBot(), RingRandomBot(s()), RingRaiseBot(0.7), EquityBot(s())], None
-    raise ValueError(f"unknown field {name!r}")
+        agents = [EquityBot(s()) for _ in range(5)]
+    elif name == "shove":
+        agents = [ShoveBot(s()), ShoveBot(s()), RingCallBot(), EquityBot(s()), ShoveBot(s())]
+    elif name == "mixed":
+        agents = [EquityBot(s()), RingCallBot(), RingRandomBot(s()), RingRaiseBot(0.7), EquityBot(s())]
+    else:
+        raise ValueError(f"unknown field {name!r}")
+    for i, a in enumerate(agents):  # distinct names, so opponent models keep them apart
+        a.name = f"{type(a).__name__}{i}"
+    return agents, None
 
 
 def bb100(per_deal, bb: int = 20) -> np.ndarray:
@@ -73,7 +79,9 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--fields", default=",".join([*TEMPLATES, "templates", *BASELINES, "self"]))
     p.add_argument("--deals", type=int, default=200)
-    p.add_argument("--option", default=None, help="a RingAgent bool flag to A/B (off vs on)")
+    p.add_argument("--option", default=None,
+                   help="a RingAgent bool flag to A/B (off vs on), or 'models': opponent models "
+                        "learned during the match from an empty store")
     p.add_argument("--search-seconds", type=float, default=0.3)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--stack-bb", type=int, default=100, help="starting stacks in big blinds")
@@ -87,12 +95,17 @@ def main():
         t0 = time.time()
         res = {}
         for on in arms:
-            kw = {} if on is None else {args.option: on}
-            agent = RingAgent(pf, hu, seed=1, search_seconds=args.search_seconds, **kw)
+            kw = {} if on is None or args.option == "models" else {args.option: on}
+            agent = RingAgent(pf, hu, seed=1, search_seconds=args.search_seconds, name="hero", **kw)
             agent.warmup()
+            observer = None
+            if args.option == "models" and on:
+                store = OpponentStore(exclude={"hero"})
+                agent.models = PreflopModel(store)
+                observer = StoreFeeder(store)
             agents, pick = make_field(name, args.seed, pf, hu, args.search_seconds)
             res[on] = bb100(ring_match(agent, agents, args.deals, seed=args.seed, pick=pick,
-                                          stack_bb=args.stack_bb).per_deal)
+                                          stack_bb=args.stack_bb, observer=observer).per_deal)
         line = "  ".join(f"{'' if on is None else ('on ' if on else 'off')}{x.mean():+8.1f} ± {ci95(x):6.1f}"
                          for on, x in res.items())
         if args.option:

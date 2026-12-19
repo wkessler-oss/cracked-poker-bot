@@ -19,6 +19,9 @@ Stat definitions (street 0 preflop ... 3 river; ``-1`` for whole-hand stats):
     three_bet            facing exactly one raise preflop; re-raise
     fold_to_three_bet    opened, then faced a re-raise; fold
     fold_to_steal        in a blind facing an unopposed CO/BTN/SB open; fold
+    pf_<spot>_call, pf_<spot>_raise   every preflop decision with chips to call, by
+                         spot: unopened (no one in), limped, raised (one raise),
+                         reraised (two or more); call / raise
     cbet                 last aggressor of the previous street, first chance to bet; bet
     fold_to_cbet         facing that bet; fold
     aggression           any post-flop decision; bet or raise
@@ -34,6 +37,7 @@ STEAL_POSITIONS = {"CO", "BTN", "SB"}
 BLINDS = {"SB", "BB"}
 SIZE_BUCKETS = (0.4, 0.6, 0.85, 1.15, 1.7)  # pot-fraction bucket edges; last bucket is > 1.7
 STREET_LETTER = "PFTR"
+PF_SPOTS = ("unopened", "limped", "raised", "reraised")  # preflop spots for pf_<spot>_call/raise
 
 
 def size_bucket(frac: float | None, all_in: bool = False) -> str:
@@ -111,6 +115,10 @@ def hand_features(record: dict) -> dict[str, PlayerHand]:
             vpip.add(p.seat)
         if raised:
             pfr.add(p.seat)
+        if (a.get("to_call") or 0) > 0:
+            spot = PF_SPOTS[min(ri, 2) + 1] if ri else ("limped" if entered else "unopened")
+            p.count(f"pf_{spot}_call", 0, called)
+            p.count(f"pf_{spot}_raise", 0, raised)
         if a["seat"] not in seen_first:
             seen_first.add(a["seat"])
             if not entered and pos.get(a["seat"]) != "BB":

@@ -491,6 +491,8 @@ class Session:
             d = s.to_act
             view = self._view(d)
             if not self.agent_ready:
+                # Names by dense seat, for opponent models (agents may ignore them).
+                self.agent.seat_names = [self.hand_roster.get(x, {}).get("name") for x in self.dense]
                 self.agent.new_hand(d, s.n, 0)
                 self.agent_ready = True
             try:

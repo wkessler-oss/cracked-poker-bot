@@ -67,9 +67,15 @@ async def run_live(args, agent) -> None:
         sys.exit("set OPENPOKER_API_KEY to play on Open Poker")
     rules = load_rules(args.rules_file)
     session = Session(agent, buy_in=args.buy_in, seed=random.randrange(2**31), log=print, rules=rules)
+    hook, store = opponent_updater(args.opponents_db, rules)
+    if args.models:  # step 3: opponent models in the preflop belief updates
+        from pokerbot.opponents.model import PreflopModel
+
+        agent.models = PreflopModel(store)
+        print("opponent models on")
     client = Client(session, key, url=args.url, max_hands=args.hands, think_seconds=args.think_seconds,
                     log_path=args.log, api=API, on_rules=lambda r: save_rules(args.rules_file, r),
-                    on_message=opponent_updater(args.opponents_db, rules))
+                    on_message=hook)
     try:
         await client.run()
     finally:
@@ -77,7 +83,7 @@ async def run_live(args, agent) -> None:
 
 
 def opponent_updater(db_path: str, rules: dict | None):
-    """A message hook that keeps the opponent store current, hand by hand."""
+    """(message hook that keeps the opponent store current hand by hand, the store)."""
     from pokerbot.openpoker.records import HandRecorder
     from pokerbot.opponents.store import OpponentStore
 
@@ -97,7 +103,7 @@ def opponent_updater(db_path: str, rules: dict | None):
             store.add_records(recorder.records)
             recorder.records.clear()
 
-    return hook
+    return hook, store
 
 
 def load_rules(path: str) -> dict | None:
@@ -148,6 +154,7 @@ def main() -> None:
                    help="table rules settled from live play, loaded at start and updated when they change")
     p.add_argument("--think-seconds", type=float, default=40.0, help="backstop per decision (server: 45 s)")
     p.add_argument("--url", default=URL)
+    p.add_argument("--models", action="store_true", help="use opponent models in belief updates (step 3)")
     p.add_argument("--log", default=None, help="append every message to this JSON-lines file")
     p.add_argument("--seed", type=int, default=None)
     args = p.parse_args()

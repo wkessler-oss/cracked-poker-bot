@@ -104,6 +104,7 @@ class RingAgent(TableAgent):
                  runouts: int = 1, equity_samples: int = 300, time_margin: float | None = None,
                  multiway_reads: bool = False, overbet_reads: bool = False, pf_safe: bool = False,
                  pf_purify: bool = False, pf_rank: bool = False, pf_deep_cap: bool = False,
+                 models=None,
                  name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
@@ -116,6 +117,11 @@ class RingAgent(TableAgent):
         self.pf_purify = pf_purify or pf_safe  # see PF_* above
         self.pf_rank = pf_rank or pf_safe
         self.pf_deep_cap = pf_deep_cap or pf_safe
+        # Opponent models (opponents/model.py PreflopModel) mixed into the preflop belief
+        # updates; players are known by name through ``seat_names`` (set before new_hand).
+        self.models = models
+        self.seat_names: list | None = None
+        self.model_updates = 0
         self._pf_mass_cache: dict = {}
         if search_seconds is not None and time_margin is None:
             time_margin = max(0.05, 0.05 * search_seconds)
@@ -185,10 +191,13 @@ class RingAgent(TableAgent):
     def _observe(self, street: int, seat: int, a: Action) -> None:
         if street == PREFLOP:
             e = self._pf_edge(seat, a)
+            lk = self._model_likelihood(seat, a)
             if e is None:
                 self._lose_preflop()
+                if lk is not None:  # off the tree the model alone still narrows the range
+                    self.beliefs[seat] *= lk[1] * lk[0] + (1 - lk[1])
             else:
-                self._pf_advance(seat, e)
+                self._pf_advance(seat, e, lk)
             return
         if self._players_at_start(street) >= 3:
             if self.multiway_reads or self.overbet_reads:
@@ -277,8 +286,34 @@ class RingAgent(TableAgent):
         x = (a.amount - real.max_bet()) / (real.pot + real.to_call(seat))
         return edges[translate_raise(x, fracs, self.rng)]
 
-    def _pf_advance(self, seat: int, e: int) -> None:
-        self.beliefs[seat] *= self._pf_table(self.pf_node)[COMBO_CLASS, e]
+    def _model_likelihood(self, seat: int, a: Action):
+        """(P_model(action | combo) over 1326 combos, weight) for an observed
+        preflop action, or None without a model, a name or chips to call."""
+        if self.models is None or not self.seat_names or self.seat_names[seat] is None:
+            return None
+        real = self.real
+        if real.to_call(seat) <= 0:
+            return None
+        pre = real.history[PREFLOP]
+        raises = sum(1 for _, x in pre if x.kind == ActionType.RAISE)
+        if raises:
+            spot = "raised" if raises == 1 else "reraised"
+        else:
+            spot = "limped" if any(x.kind == ActionType.CALL for _, x in pre) else "unopened"
+        if a.kind == ActionType.RAISE and a.amount > real.max_bet():
+            kind = "raise"
+        else:
+            kind = "fold" if a.kind == ActionType.FOLD else "call"
+        rng = np.bincount(COMBO_CLASS, weights=self.beliefs[seat], minlength=169)
+        lm, w = self.models.likelihood(self.seat_names[seat], spot, kind, rng)
+        if w <= 0:
+            return None
+        self.model_updates += 1
+        return lm[COMBO_CLASS], w
+
+    def _pf_advance(self, seat: int, e: int, lk=None) -> None:
+        bp = self._pf_table(self.pf_node)[COMBO_CLASS, e]
+        self.beliefs[seat] *= bp if lk is None else lk[1] * lk[0] + (1 - lk[1]) * bp
         t = self.pf.tree
         self.pf_node = int(t.child[t.child_start[self.pf_node] + e])
 

@@ -46,15 +46,21 @@ def masked_view(state: TableState, seat: int) -> TableState:
 
 
 def play_ring_hand(agents, stacks, button: int, hole, board,
-                   config: TableConfig = TableConfig()) -> list[int]:
-    """One hand; returns each seat's net chips.  Illegal actions raise."""
+                   config: TableConfig = TableConfig(), observer=None) -> list[int]:
+    """One hand; returns each seat's net chips.  Illegal actions raise.
+    Every agent is told the names at the table (``seat_names``) first, and
+    ``observer(state, agents)`` sees the finished hand."""
     n = len(agents)
     state = TableState.new_hand(config, stacks, button, hole, board)
+    names = [getattr(a, "name", None) for a in agents]
     for s, a in enumerate(agents):
+        a.seat_names = names
         a.new_hand(s, n, button)
     while not state.finished:
         p = state.to_act
         state.apply(agents[p].act(masked_view(state, p)))
+    if observer is not None:
+        observer(state, agents)
     return state.payoffs()
 
 
@@ -67,7 +73,7 @@ class RingResult:
 
 def ring_match(hero: TableAgent, field_agents: list[TableAgent], deals: int, seed: int = 0,
                stack_bb: int = 100, config: TableConfig = TableConfig(),
-               pick: int | None = None) -> RingResult:
+               pick: int | None = None, observer=None) -> RingResult:
     n = (pick or len(field_agents)) + 1
     rng = random.Random(seed)
     pick_rng = random.Random(f"pick-{seed}")
@@ -83,7 +89,7 @@ def ring_match(hero: TableAgent, field_agents: list[TableAgent], deals: int, see
         for r in range(n):
             seats = list(table)
             seats.insert(r, hero)
-            total += play_ring_hand(seats, stacks, 0, hole, board, config)[r]
+            total += play_ring_hand(seats, stacks, 0, hole, board, config, observer)[r]
         per_deal[d] = total / n
     scale = 1000.0 / config.big_blind
     ci = 1.96 * per_deal.std(ddof=1) / math.sqrt(deals) * scale if deals > 1 else float("inf")

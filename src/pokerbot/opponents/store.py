@@ -24,11 +24,23 @@ bots) are never modelled.
 from __future__ import annotations
 
 import json
+import functools
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 
 from .features import hand_features
+
+
+def _locked(method):
+    """Serialize a store call: the live bot records hands on its network task
+    while the agent reads estimates in a worker thread."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return wrapper
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS opponents (name TEXT PRIMARY KEY, first_seen REAL, last_seen REAL, hands INTEGER);
@@ -54,6 +66,10 @@ DEFAULT_PRIOR = {
     ("fold_to_cbet", 1): 0.45, ("fold_to_cbet", 2): 0.45, ("fold_to_cbet", 3): 0.45,
     ("aggression", 1): 0.30, ("aggression", 2): 0.28, ("aggression", 3): 0.25,
     ("wtsd", -1): 0.30, ("wsd", -1): 0.50,
+    ("pf_unopened_call", 0): 0.08, ("pf_unopened_raise", 0): 0.22,
+    ("pf_limped_call", 0): 0.30, ("pf_limped_raise", 0): 0.10,
+    ("pf_raised_call", 0): 0.15, ("pf_raised_raise", 0): 0.07,
+    ("pf_reraised_call", 0): 0.30, ("pf_reraised_raise", 0): 0.12,
 }
 PRIOR_WEIGHT = 20.0
 MIN_POOL = 200
@@ -83,7 +99,8 @@ class Estimate:
 class OpponentStore:
     def __init__(self, path: str = ":memory:", exclude: set[str] | None = None,
                  prior_weight: float = PRIOR_WEIGHT):
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.lock = threading.RLock()
         self.db.executescript(SCHEMA)
         self.exclude = set(exclude or ())
         self.prior_weight = prior_weight
@@ -93,6 +110,7 @@ class OpponentStore:
         self.db.close()
 
     # ------------------------------------------------------------ updates
+    @_locked
     def add_hand(self, record: dict, ts: float | None = None) -> bool:
         """Add one hand record; False if it was already stored or unusable."""
         hid = record.get("hand_id")
@@ -133,6 +151,7 @@ class OpponentStore:
         return sum(self.add_hand(r) for r in records)
 
     # ------------------------------------------------------------ priors
+    @_locked
     def refresh_priors(self) -> dict:
         """Pooled population rates (all modelled players) where there is enough data."""
         pooled = {(s, st): (n, k) for s, st, n, k in self.db.execute(
@@ -162,6 +181,7 @@ class OpponentStore:
         row = self.db.execute("SELECT hands FROM opponents WHERE name = ?", (name,)).fetchone()
         return row[0] if row else 0
 
+    @_locked
     def estimate(self, name: str, stat: str, street: int) -> Estimate:
         row = self.db.execute("SELECT opportunities, successes FROM stat_counts WHERE name = ? AND stat = ? "
                               "AND street = ?", (name, stat, street)).fetchone()
