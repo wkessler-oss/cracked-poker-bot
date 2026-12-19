@@ -120,3 +120,72 @@ def test_client_stops_on_bad_key():
 
     client = asyncio.run(main())
     assert client.stopping
+
+
+@pytest.mark.parametrize("seats,remote,rules", [
+    ([0, 1, 2, 3, 4, 5], 1, {"clockwise_increasing": False}),
+    ([0, 2, 5], 2, {"clockwise_increasing": False}),
+    ([1, 4], 1, {"heads_up_dealer_posts_sb": False}),
+    ([2, 3], 3, {"heads_up_dealer_posts_sb": False, "clockwise_increasing": False}),
+])
+def test_session_settles_unstated_table_rules(seats, remote, rules):
+    """Starting from the default guesses, the session finds the mock's rules
+    from the first contradiction, replays the hand, and loses no hands."""
+    from pokerbot.openpoker.session import DEFAULT_RULES
+    field = _field([s for s in seats if s != remote], seed=len(seats) + 10)
+    table = MockTable(field, remote, seed=13, rules=rules, amount_mode="to_total", send_delta=False)
+    session = Session(Recorder(5), seed=4)
+    res = asyncio.run(_direct(session, table, 60))
+    assert res.hands == 60 and res.rejected == 0
+    assert session.stats.broken_hands == 0, session.stats.reasons
+    expected = dict(DEFAULT_RULES, **rules)
+    if len(seats) == 2:
+        assert session.rules["heads_up_dealer_posts_sb"] == expected["heads_up_dealer_posts_sb"]
+    else:
+        assert session.rules["clockwise_increasing"] == expected["clockwise_increasing"]
+    changes = [n for n in session.notes if n["type"] == "rules_changed"]
+    assert len(changes) == 1
+
+
+def test_amount_is_not_needed():
+    """With amount reported as a street total and no contribution_delta, the
+    replica still holds (it uses the stack after each action)."""
+    field = _field([0, 1, 3], seed=21)
+    table = MockTable(field, 3, seed=14, amount_mode="to_total", send_delta=False, echo_own=True)
+    session = Session(Recorder(6), seed=5)
+    res = asyncio.run(_direct(session, table, 60))
+    assert session.stats.broken_hands == 0 and res.rejected == 0
+
+
+def test_parse_logs_reproduces_the_hands(tmp_path):
+    """A mock session logged to JSON lines replays into per-hand records whose
+    nets match the mock and whose bet sizes are pot fractions."""
+    from pokerbot.openpoker.client import Client
+    from pokerbot.openpoker.mock import serve
+    from pokerbot.openpoker.records import parse_log
+
+    log = tmp_path / "op.jsonl"
+
+    async def main():
+        table = MockTable(_field([0, 1, 3, 4], seed=8), 3, seed=15, echo_own=False,
+                          rules={"clockwise_increasing": False})
+        server, port, done = await serve(table, 30, api_key="k")
+        client = Client(Session(RingRandomBot(7), seed=8), "k", url=f"ws://127.0.0.1:{port}", max_hands=30,
+                        log=lambda m: None, min_send_interval=0.0, log_path=str(log))
+        await asyncio.wait_for(client.run(), 60)
+        res = await asyncio.wait_for(done, 10)
+        server.close()
+        return res
+
+    res = asyncio.run(main())
+    with open(log) as f:
+        rec = parse_log(f)
+    assert len(rec.records) == 30 and rec.summary.broken == 0
+    assert len(rec.summary.rule_changes) == 1
+    assert sum(r["net"][3] for r in rec.records) == res.remote_net
+    for r in rec.records:
+        assert sum(r["net"].values()) == 0
+        for a in r["actions"]:
+            if a["action"] in ("raise", "all_in") and "frac" in a:
+                assert a["frac"] > 0
+    assert rec.summary.amount_matches["added"] > 0
