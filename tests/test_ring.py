@@ -6,11 +6,13 @@ import pytest
 from pokerbot.abstraction.equity import HOLE_CARDS
 from pokerbot.cards import cards_from_str
 from pokerbot.game import Action
-from pokerbot.multiway.agent import RingAgent, _HeadsUp
+from pokerbot.abstraction.isomorphism import preflop_class
+from pokerbot.multiway.agent import COMBO_CLASS, PF_PURIFY, RingAgent, _HeadsUp
 from pokerbot.multiway.arena import masked_view, play_ring_hand, ring_match
 from pokerbot.multiway.bots import EquityBot, RingCallBot, RingRaiseBot, RingRandomBot
 from pokerbot.multiway.equity import equity
 from pokerbot.multiway.preflop import PreflopBlueprint, PreflopConfig
+from pokerbot.multiway.strength import preflop_rank
 from pokerbot.multiway.table import FLOP, TableConfig, TableState
 
 
@@ -115,3 +117,71 @@ def test_ring_agent_heads_up_table(small_blueprint):
     r = ring_match(agent, [RingCallBot()], 15, seed=9)
     assert np.isfinite(r.result.mbb_per_hand)
     assert agent.preflop_lost == 0 and agent.hu_solves > 0
+
+
+# ---------------------------------------------------------------- preflop safety (pf_safe)
+def _decision_nodes(pf, limit=40):
+    t = pf.tree
+    return [n for n in range(t.num_nodes) if int(t.num_children[n]) > 1][:limit]
+
+
+def test_pf_safe_off_plays_the_blueprint_unchanged(preflop3):
+    agent = RingAgent({3: preflop3}, None, seed=1)
+    agent.new_hand(0, 3, 0)
+    for node in _decision_nodes(preflop3):
+        for hole in ((0, 1), (48, 49), (12, 33)):
+            np.testing.assert_array_equal(agent._pf_probs(node, hole),
+                                          preflop3.strategy(node, preflop_class(*hole)))
+
+
+def test_pf_safe_ranks_thin_nodes_and_purifies(preflop3):
+    """At an undertrained node the node's frequencies over our range are kept
+    but given out by hand strength; actions under PF_PURIFY are dropped."""
+    agent = RingAgent({3: preflop3}, None, seed=1, pf_safe=True)
+    agent.new_hand(0, 3, 0)
+    rank = np.asarray(preflop_rank())
+    order = np.argsort(rank)  # weakest first
+    t = preflop3.tree
+    w = np.bincount(COMBO_CLASS, minlength=169).astype(float)  # our range: every combo
+    for node in _decision_nodes(preflop3, 10):
+        s0, k = int(t.child_start[node]), int(t.num_children[node])
+        aggr = np.argsort(np.argsort(t.edge_amount[s0:s0 + k]))  # 0 = fold ... k-1 = biggest raise
+        mixes = np.array([agent._pf_ranked(node, c) for c in range(169)])
+        level = mixes @ aggr
+        assert np.all(np.diff(level[order]) >= -1e-9)  # stronger hands never play more passively
+        table = preflop3.strategy_table(node)
+        np.testing.assert_allclose(w @ mixes / w.sum(), w @ table / w.sum(), atol=1e-9)
+        for c in range(0, 169, 7):
+            p = agent._pf_probs(node, (4 * (c % 13), 4 * (c % 13) + 1))
+            assert np.all((p == 0) | (p >= PF_PURIFY)) and p.sum() == pytest.approx(1.0)
+
+
+class _MaxRaiser(RingAgent):
+    """Always takes the biggest preflop edge (to reach the tree's all-in)."""
+
+    def _pf_probs(self, node, hole):
+        t = self.pf.tree
+        s0, k = int(t.child_start[node]), int(t.num_children[node])
+        p = np.zeros(k)
+        p[int(np.argmax(t.edge_amount[s0:s0 + k]))] = 1.0
+        return p
+
+
+@pytest.mark.parametrize("safe", [False, True])
+def test_pf_safe_caps_a_deep_all_in(preflop3, small_blueprint, safe):
+    """200bb deep, the tree's (100bb) all-in is a raise to 100bb with pf_safe."""
+    agents = [_MaxRaiser({3: preflop3}, small_blueprint, seed=i, search_seconds=None, search_iters=5,
+                         equity_samples=20, pf_safe=safe) for i in range(3)]
+    rng = random.Random(3)
+    cards = rng.sample(range(52), 11)
+    hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
+    s = TableState.new_hand(TableConfig(), [4000] * 3, 0, hole, tuple(cards[6:]))
+    for i, a in enumerate(agents):
+        a.new_hand(i, 3, 0)
+    biggest = 0
+    while not s.finished and s.street == 0:
+        a = agents[s.to_act].act(masked_view(s, s.to_act))
+        if a.amount:
+            biggest = max(biggest, a.amount)
+        s.apply(a)
+    assert biggest == (2000 if safe else 4000)

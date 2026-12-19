@@ -15,11 +15,13 @@ it.
 from __future__ import annotations
 
 import itertools
+import random
 from functools import lru_cache
 
 import numpy as np
 
 from ..abstraction.equity import HOLE_CARDS, river_equities_for_board
+from ..abstraction.isomorphism import preflop_class
 
 _HOLES = np.asarray(HOLE_CARDS, np.int64)
 NUM_HOLES = len(_HOLES)
@@ -87,3 +89,25 @@ def action_likelihood(q: np.ndarray, kind: str, frac: float = 0.0, facing: bool 
     if kind == "check":
         return 1.0 - 0.6 * _sigmoid((q - 0.85) / 0.05)  # strong hands sometimes check
     raise ValueError(kind)
+
+
+@lru_cache(maxsize=1)
+def preflop_rank() -> list[float]:
+    """Rank in [0, 1] of each of the 169 preflop classes by equity vs one
+    random hand (1 = the strongest), weighted by combo counts."""
+    from .equity import equity
+
+    rng = random.Random(0)
+    rep, combos = {}, {}
+    for a in range(52):
+        for b in range(a + 1, 52):
+            c = preflop_class(a, b)
+            rep.setdefault(c, (a, b))
+            combos[c] = combos.get(c, 0) + 1
+    eq = {c: equity(h, (), [None], 3000, rng) for c, h in rep.items()}
+    order = sorted(eq, key=eq.get)  # weakest first
+    rank, seen, total = [0.0] * 169, 0, sum(combos.values())
+    for c in order:
+        seen += combos[c]
+        rank[c] = seen / total  # share of combos at or below this class
+    return rank

@@ -48,11 +48,17 @@ from ..search.subgame import Subgame
 from .arena import TableAgent
 from .equity import equity
 from .preflop import DECISION, PreflopBlueprint
-from .strength import action_likelihood, board_strength, range_percentile
+from .strength import action_likelihood, board_strength, preflop_rank, range_percentile
 from .table import FLOP, PREFLOP, RIVER, TableConfig, TableState
 
 NUM_HOLES = len(HOLE_CARDS)
 COMBO_CLASS = np.array([preflop_class(int(a), int(b)) for a, b in HOLE_CARDS])
+
+# Preflop safety (``pf_safe``), from live losses on 2026-12-19:
+PF_PURIFY = 0.05  # actions the blueprint takes less often than this are not played
+PF_THIN_MASS = 20_000.0  # nodes whose median strategy weight per hand class is lower are
+#                          undertrained: their frequencies are kept but given out by hand strength
+PF_DEEP = 1.2  # a tree all-in is played as a raise to the tree's stack when ours is deeper than this
 HU_BB = 100  # the heads-up engine's big blind
 OVERBET = 1.5  # pot fraction from which ``overbet_reads`` reads a bet
 _DUMMY = Deal(hole=((0, 1), (2, 3)), board=(4, 5, 6, 7, 8))
@@ -96,7 +102,8 @@ class RingAgent(TableAgent):
     def __init__(self, preflop: dict[int, PreflopBlueprint], hu_blueprint, seed: int = 0, *,
                  search_seconds: float | None = 5.0, search_iters: int = 100_000, k_cont: int = 4,
                  runouts: int = 1, equity_samples: int = 300, time_margin: float | None = None,
-                 multiway_reads: bool = False, overbet_reads: bool = False, name: str = "ring-agent"):
+                 multiway_reads: bool = False, overbet_reads: bool = False, pf_safe: bool = False,
+                 name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
         self.rng = random.Random(seed)
@@ -105,6 +112,8 @@ class RingAgent(TableAgent):
         self.equity_samples = equity_samples
         self.multiway_reads = multiway_reads  # narrow ranges from post-flop actions in 3+ player pots
         self.overbet_reads = overbet_reads  # ... but only from bets/raises of at least OVERBET pot
+        self.pf_safe = pf_safe  # purify, rank thin nodes, cap deep all-ins (see PF_*)
+        self._pf_mass_cache: dict = {}
         if search_seconds is not None and time_margin is None:
             time_margin = max(0.05, 0.05 * search_seconds)
         self.time_margin = time_margin or 0.0
@@ -131,6 +140,8 @@ class RingAgent(TableAgent):
         st = HUNLState.street_root(config, _DUMMY, 0, 1_000, HU_RIVER)
         Subgame(st, np.ones((2, NUM_HOLES)), SEARCH_RIVER, board=np.asarray(board, np.int64)).solve(2)
         equity((0, 1), board[:3], [np.ones(NUM_HOLES)], 10, random.Random(0))
+        if self.pf_safe:
+            preflop_rank()  # cached hand ranking for thin preflop nodes
 
     # ------------------------------------------------------------ hand state
     def new_hand(self, seat: int, n: int, button: int) -> None:
@@ -268,6 +279,52 @@ class RingAgent(TableAgent):
         t = self.pf.tree
         self.pf_node = int(t.child[t.child_start[self.pf_node] + e])
 
+    def _pf_probs(self, node: int, hole) -> np.ndarray:
+        cls = preflop_class(*hole)
+        probs = self.pf.strategy(node, cls)
+        if not self.pf_safe:
+            return probs
+        if self._pf_mass(node) < PF_THIN_MASS:
+            probs = self._pf_ranked(node, cls)
+        kept = np.where(probs >= PF_PURIFY, probs, 0.0)
+        return kept / kept.sum() if kept.sum() > 0 else probs
+
+    def _pf_mass(self, node: int) -> float:
+        key = (self.n, node)
+        if key not in self._pf_mass_cache:
+            k = int(self.pf.tree.num_children[node])
+            o = int(self.pf.off[node])
+            self._pf_mass_cache[key] = float(np.median(self.pf.ssum[o:o + 169 * k].reshape(169, k).sum(1)))
+        return self._pf_mass_cache[key]
+
+    def _pf_ranked(self, node: int, cls: int) -> np.ndarray:
+        """The node's action frequencies over our range, handed out by hand
+        strength: the most aggressive action to the strongest hands, fold to
+        the weakest.  Returns the action mix for class ``cls``."""
+        t = self.pf.tree
+        s0, k = int(t.child_start[node]), int(t.num_children[node])
+        tab = self._pf_table(node)
+        w = np.bincount(COMBO_CLASS, weights=self.beliefs[self.seat], minlength=169)
+        total = w.sum()
+        if total <= 0:
+            return tab[cls]
+        freq = (w[:, None] * tab).sum(0) / total
+        rank = np.asarray(preflop_rank())
+        strong = np.argsort(-rank)
+        cum = np.cumsum(w[strong]) / total
+        pos = int(np.flatnonzero(strong == cls)[0])
+        hi = cum[pos]
+        lo = hi - w[cls] / total
+        by_aggression = np.argsort(-t.edge_amount[s0:s0 + k], kind="stable")  # all-in first, fold last
+        bounds = np.concatenate([[0.0], np.cumsum(freq[by_aggression])])
+        probs = np.zeros(k)
+        for i, e in enumerate(by_aggression):
+            probs[e] = max(0.0, min(hi, bounds[i + 1]) - max(lo, bounds[i]))
+        if probs.sum() <= 0:  # a class outside our range: the action at its place in the order
+            i = min(int(np.searchsorted(bounds, hi, side="left")) - 1, k - 1)
+            probs[by_aggression[max(i, 0)]] = 1.0
+        return probs / probs.sum()
+
     def _pf_act(self, hole) -> Action | None:
         if self.pf_lost:
             return None
@@ -275,7 +332,7 @@ class RingAgent(TableAgent):
         if t.kind[node] != DECISION or t.player[node] != self._tree_seat(self.seat):
             self._lose_preflop()
             return None
-        probs = self.pf.strategy(node, preflop_class(*hole))
+        probs = self._pf_probs(node, hole)
         e = self.rng.choices(range(len(probs)), weights=probs)[0]
         amt = int(t.edge_amount[t.child_start[node] + e])
         self._pf_advance(self.seat, e)
@@ -287,6 +344,9 @@ class RingAgent(TableAgent):
         if b is None:
             return Action.call()
         if amt >= t.stack:
+            cap = self.pf.config.stack_bb * real.config.big_blind
+            if self.pf_safe and b[1] > PF_DEEP * cap:  # deeper than the tree: risk what it assumed
+                return Action.raise_to(int(max(b[0], cap)))
             return Action.raise_to(b[1])
         c = t.committed[node]
         q = int(t.player[node])

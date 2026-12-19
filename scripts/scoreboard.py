@@ -12,6 +12,9 @@ Fields (5 opponents; the agent plays every seat of every deal, see arena.py):
 * ``self``: five copies of our own agent (the safety check);
 * ``equity``, ``shove``, ``mixed``: the earlier baselines.
 
+``--stack-bb`` sets the starting stacks (default 100; Open Poker stacks
+run from 50 to well over 250).
+
 Each line is bb/100 with a 95% interval over deals.  With ``--option`` the
 agent is run with that RingAgent flag off and on against the same deals and
 freshly seeded fields, and the paired difference on - off is printed too.
@@ -73,11 +76,12 @@ def main():
     p.add_argument("--option", default=None, help="a RingAgent bool flag to A/B (off vs on)")
     p.add_argument("--search-seconds", type=float, default=0.3)
     p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--stack-bb", type=int, default=100, help="starting stacks in big blinds")
     args = p.parse_args()
     hu = Blueprint.load(Blueprint.latest("checkpoints/medium500"))
     pf = {n: PreflopBlueprint.load(f"checkpoints/preflop/n{n}_100bb.npz") for n in range(2, 7)}
     arms = (False, True) if args.option else (None,)
-    print(f"{args.deals} deals x 6 seats per field, search {args.search_seconds}s"
+    print(f"{args.deals} deals x 6 seats per field, {args.stack_bb}bb, search {args.search_seconds}s"
           + (f", A/B on {args.option}" if args.option else ""), flush=True)
     for name in args.fields.split(","):
         t0 = time.time()
@@ -87,7 +91,8 @@ def main():
             agent = RingAgent(pf, hu, seed=1, search_seconds=args.search_seconds, **kw)
             agent.warmup()
             agents, pick = make_field(name, args.seed, pf, hu, args.search_seconds)
-            res[on] = bb100(ring_match(agent, agents, args.deals, seed=args.seed, pick=pick).per_deal)
+            res[on] = bb100(ring_match(agent, agents, args.deals, seed=args.seed, pick=pick,
+                                          stack_bb=args.stack_bb).per_deal)
         line = "  ".join(f"{'' if on is None else ('on ' if on else 'off')}{x.mean():+8.1f} ± {ci95(x):6.1f}"
                          for on, x in res.items())
         if args.option:

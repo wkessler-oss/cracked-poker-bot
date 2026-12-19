@@ -28,35 +28,12 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, replace
-from functools import lru_cache
 
 from ..abstraction.isomorphism import hole_index, preflop_class
 from ..game import Action
 from .arena import TableAgent
-from .strength import board_strength
+from .strength import board_strength, preflop_rank  # noqa: F401  (re-exported)
 from .table import PREFLOP, TableState
-
-
-@lru_cache(maxsize=1)
-def preflop_rank() -> list[float]:
-    """Rank in [0, 1] of each of the 169 preflop classes by equity vs one
-    random hand (1 = the strongest), weighted by combo counts."""
-    from .equity import equity
-
-    rng = random.Random(0)
-    rep, combos = {}, {}
-    for a in range(52):
-        for b in range(a + 1, 52):
-            c = preflop_class(a, b)
-            rep.setdefault(c, (a, b))
-            combos[c] = combos.get(c, 0) + 1
-    eq = {c: equity(h, (), [None], 3000, rng) for c, h in rep.items()}
-    order = sorted(eq, key=eq.get)  # weakest first
-    rank, seen, total = [0.0] * 169, 0, sum(combos.values())
-    for c in order:
-        seen += combos[c]
-        rank[c] = seen / total  # share of combos at or below this class
-    return rank
 
 
 @dataclass(frozen=True)
