@@ -44,7 +44,9 @@ def main() -> None:
     reasons = Counter()
     for s in summaries:
         reasons.update(s.reasons)
-    print(f"hands {hands}   replica breaks {broken} ({broken / max(hands, 1):.2%})  {dict(reasons)}")
+    incomplete = sum(s.incomplete for s in summaries)
+    print(f"hands {hands}   replica breaks {broken} ({broken / max(hands, 1):.2%})  {dict(reasons)}"
+          f"   incomplete (cut off by restarts) {incomplete}")
     for s in summaries:
         for c in s.rule_changes:
             print(f"rules changed in hand {c['hand_id']}: {c['from']} -> {c['to']}  ({c['evidence']})")
