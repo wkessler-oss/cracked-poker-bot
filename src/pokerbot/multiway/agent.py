@@ -54,6 +54,7 @@ from .table import FLOP, PREFLOP, RIVER, TableConfig, TableState
 NUM_HOLES = len(HOLE_CARDS)
 COMBO_CLASS = np.array([preflop_class(int(a), int(b)) for a, b in HOLE_CARDS])
 HU_BB = 100  # the heads-up engine's big blind
+OVERBET = 1.5  # pot fraction from which ``overbet_reads`` reads a bet
 _DUMMY = Deal(hole=((0, 1), (2, 3)), board=(4, 5, 6, 7, 8))
 
 
@@ -95,7 +96,7 @@ class RingAgent(TableAgent):
     def __init__(self, preflop: dict[int, PreflopBlueprint], hu_blueprint, seed: int = 0, *,
                  search_seconds: float | None = 5.0, search_iters: int = 100_000, k_cont: int = 4,
                  runouts: int = 1, equity_samples: int = 300, time_margin: float | None = None,
-                 multiway_reads: bool = False, name: str = "ring-agent"):
+                 multiway_reads: bool = False, overbet_reads: bool = False, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
         self.rng = random.Random(seed)
@@ -103,6 +104,7 @@ class RingAgent(TableAgent):
         self.k_cont, self.runouts = k_cont, runouts
         self.equity_samples = equity_samples
         self.multiway_reads = multiway_reads  # narrow ranges from post-flop actions in 3+ player pots
+        self.overbet_reads = overbet_reads  # ... but only from bets/raises of at least OVERBET pot
         if search_seconds is not None and time_margin is None:
             time_margin = max(0.05, 0.05 * search_seconds)
         self.time_margin = time_margin or 0.0
@@ -175,7 +177,7 @@ class RingAgent(TableAgent):
                 self._pf_advance(seat, e)
             return
         if self._players_at_start(street) >= 3:
-            if self.multiway_reads:
+            if self.multiway_reads or self.overbet_reads:
                 self._read_multiway(street, seat, a)
             return
         hu = self.hu
@@ -215,6 +217,8 @@ class RingAgent(TableAgent):
             kind = "bet"
             frac = (a.amount - real.max_bet()) / max(real.pot + to_call, 1)
             facing = real.max_bet() > 0
+        if self.overbet_reads and not self.multiway_reads and (kind != "bet" or frac < OVERBET):
+            return
         strength = board_strength(board)
         w = self.beliefs[seat]
         q = range_percentile(strength, w)
