@@ -122,6 +122,11 @@ class Session:
         return out if out is not None else ([], None)
 
     def _on_connected(self, msg):
+        if self.table_id is not None:  # still seated (reconnect or restart): recover the table
+            out = [self.resync()]
+            if self.auto_rebuy:
+                out.append({"type": "set_auto_rebuy", "enabled": True})
+            return out, None
         return self.hello(), None
 
     def _on_table_joined(self, msg):
@@ -212,17 +217,22 @@ class Session:
         self.pending = None
         if d != s.to_act:
             return self._break(f"seat {seat} acted, replica expected {self.dense[s.to_act]}")
-        street = STREETS.get(msg.get("street"), s.street)
-        if street != s.street:
-            return self._break(f"action on street {street}, replica on {s.street}")
+        # Live server conventions (seen in logs, 2026-12-19): ``street`` is the
+        # street *after* the action; ``all_in`` reports contribution_delta 0
+        # and the unchanged stack, so an all-in is the player's whole stack;
+        # raises are ``amount_mode: to_total`` (street raise-to).
+        street_after = msg.get("street")
         before = s.remaining(d)
-        delta = msg.get("contribution_delta")
-        if delta is None and isinstance(msg.get("stack"), int):
-            delta = before - msg["stack"]
-        if delta is None:
-            amt = msg.get("amount") or 0
-            delta = amt if msg.get("amount_mode") != "to_total" else amt - s.street_bet[d]
         kind = msg.get("action")
+        if kind == "all_in":
+            delta = before
+        else:
+            delta = msg.get("contribution_delta")
+            if delta is None and isinstance(msg.get("stack"), int):
+                delta = before - msg["stack"]
+            if delta is None:
+                amt = msg.get("amount") or 0
+                delta = amt - s.street_bet[d] if msg.get("amount_mode") == "to_total" else amt
         if kind == "fold":
             a = Action.fold() if s.can_fold() else Action.call()
         elif kind in ("check", "call") or delta <= s.to_call(d):
@@ -232,8 +242,10 @@ class Session:
         if not s.legal(a):
             return self._break(f"illegal replica action {a} from {msg}")
         s.apply(a)
-        if isinstance(msg.get("stack"), int) and s.remaining(d) != msg["stack"]:
+        if kind != "all_in" and isinstance(msg.get("stack"), int) and s.remaining(d) != msg["stack"]:
             return self._break(f"seat {seat} stack {msg['stack']}, replica {s.remaining(d)}")
+        if street_after in STREETS and not s.finished and STREETS[street_after] != s.street:
+            return self._break(f"street after the action {street_after}, replica on {s.street}")
 
     def _on_your_turn(self, msg):
         if self._replaying:
@@ -249,17 +261,23 @@ class Session:
         hero = msg.get("hero") or {}
         if hero.get("seat") is not None:
             self.my_seat = hero["seat"]
-        if hero.get("hole_cards"):
-            try:
-                self.hole = tuple(card_from_str(c) for c in hero["hole_cards"])
-            except ValueError:
-                pass
-        if msg.get("board"):
-            try:
-                self.board = [card_from_str(c) for c in msg["board"]]
-            except ValueError:
-                pass
-        if hero.get("valid_actions") and hero.get("turn_token"):
+        live = msg.get("street") in STREETS and msg.get("hand_id") == self.hand_id and self.hand_id is not None
+        if live and not self._replaying:
+            if hero.get("hole_cards"):
+                try:
+                    self.hole = tuple(card_from_str(c) for c in hero["hole_cards"])
+                except ValueError:
+                    pass
+            if msg.get("board"):
+                try:
+                    self.board = [card_from_str(c) for c in msg["board"]]
+                except ValueError:
+                    pass
+        if live:
+            self._check_snapshot(msg)
+        # A snapshot carries a turn only inside a resync (the per-action
+        # snapshots repeat valid_actions without a token).
+        if msg.get("_resync") and hero.get("valid_actions") and hero.get("turn_token"):
             req = TurnRequest(msg.get("hand_id") or self.hand_id, hero["turn_token"], hero["valid_actions"],
                               msg.get("pot", 0), [])
             self._check_turn(req)
@@ -273,7 +291,7 @@ class Session:
             req = r or req
         snap = msg.get("snapshot")
         if snap:
-            o, r = self.handle({**snap, "type": "table_state"})
+            o, r = self.handle({**snap, "type": "table_state", "_resync": True})
             out += o
             req = r or req
         return out, req
@@ -366,6 +384,34 @@ class Session:
             return True
         finally:
             self._replaying = False
+
+    def _check_snapshot(self, msg: dict) -> None:
+        """Compare the replica with a table_state snapshot of the same hand."""
+        s = self.state
+        if s is None or self.broken or s.finished:
+            return
+        if self.pending is not None and (msg.get("actor_seat") != self.my_seat or STREETS[msg["street"]] != s.street):
+            self._apply_pending()  # the server has moved past our (unechoed) action
+            if s.finished:
+                return
+        if STREETS[msg["street"]] != s.street:
+            return  # between a street's last action and the server's own update
+        if isinstance(msg.get("pot"), int) and msg["pot"] != s.pot:
+            return self._break(f"snapshot pot {msg['pot']}, replica {s.pot}")
+        for seat in msg.get("seats", []):
+            x = seat.get("seat")
+            if x not in self.dense or not seat.get("in_hand"):
+                continue
+            d = self.dense.index(x)
+            if seat.get("folded") is not None and seat["folded"] != s.folded[d]:
+                return self._break(f"snapshot seat {x} folded {seat['folded']}, replica {s.folded[d]}")
+            if isinstance(seat.get("stack"), int) and seat["stack"] != s.remaining(d):
+                return self._break(f"snapshot seat {x} stack {seat['stack']}, replica {s.remaining(d)}")
+            if isinstance(seat.get("bet"), int) and seat["bet"] != s.street_bet[d]:
+                return self._break(f"snapshot seat {x} bet {seat['bet']}, replica {s.street_bet[d]}")
+        actor = msg.get("actor_seat")
+        if actor is not None and actor in self.dense and self.dense[s.to_act] != actor and self.pending is None:
+            self._break(f"snapshot actor {actor}, replica {self.dense[s.to_act]}")
 
     def _check_turn(self, req: TurnRequest) -> None:
         s = self.state

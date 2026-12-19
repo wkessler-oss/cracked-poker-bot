@@ -24,12 +24,20 @@ URL = "wss://openpoker.ai/ws"
 API = "https://api.openpoker.ai/api"
 
 
-def fetch_season_me(api_key: str, api: str = API, timeout: float = 10.0) -> dict:
-    """GET /season/me (score, chip_balance, chips_at_table, rebuys, rebuy_penalty, ...)."""
-    req = urllib.request.Request(f"{api}/season/me", headers={"Authorization": f"Bearer {api_key}",
-                                                             "Accept": "application/json"})
+USER_AGENT = "pokerbot-client/0.1"  # the API's CDN refuses Python's default user agent
+
+
+def api_get(path: str, api_key: str, api: str = API, timeout: float = 10.0) -> dict:
+    req = urllib.request.Request(f"{api}{path}", headers={"Authorization": f"Bearer {api_key}",
+                                                         "Accept": "application/json",
+                                                         "User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
+
+
+def fetch_season_me(api_key: str, api: str = API) -> dict:
+    """GET /season/me (score, chip_balance, chips_at_table, rebuys, rebuy_penalty, ...)."""
+    return api_get("/season/me", api_key, api)
 
 
 class Client:
@@ -69,6 +77,19 @@ class Client:
         self.log(f"season: score {data.get('score')}  balance {data.get('chip_balance')}  "
                  f"at table {data.get('chips_at_table')}  rebuys {data.get('rebuys')}  "
                  f"rebuy_penalty {data.get('rebuy_penalty')}  rank {data.get('rank')}")
+
+    async def _find_seat(self) -> None:
+        """After a restart: if the server still seats us, resync into that seat."""
+        try:
+            active = await asyncio.to_thread(api_get, "/me/active-game", self.api_key, self.api)
+        except Exception as e:
+            self._record("note", {"type": "active_game_error", "error": repr(e)})
+            return
+        self._record("note", {"type": "active_game", "data": active})
+        if active.get("playing") and active.get("table_id"):
+            self.session.table_id = active["table_id"]
+            self.session.my_seat = active.get("seat")
+            self.log(f"still seated at {active['table_id']} seat {active.get('seat')}; resyncing")
 
     def _drain_notes(self) -> None:
         for n in self.session.notes:
@@ -123,14 +144,13 @@ class Client:
 
         task = asyncio.create_task(reader())
         try:
-            resync = self.session.resync()
-            if resync is not None:
-                await self._send(ws, resync)
-            while True:
+            while True:  # (a known table is resynced when the server says "connected")
                 msg = await queue.get()
                 if msg is None:
                     return
                 self._record("in", msg)
+                if msg.get("type") == "connected" and self.api is not None and self.session.table_id is None:
+                    await self._find_seat()
                 if msg.get("type") == "error" and msg.get("code") == "auth_failed":
                     self.log("authentication failed; stopping")
                     self.stopping = True

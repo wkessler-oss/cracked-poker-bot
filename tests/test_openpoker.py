@@ -188,4 +188,20 @@ def test_parse_logs_reproduces_the_hands(tmp_path):
         for a in r["actions"]:
             if a["action"] in ("raise", "all_in") and "frac" in a:
                 assert a["frac"] > 0
-    assert rec.summary.amount_matches["added"] > 0
+    assert rec.summary.amount_matches["street_total"] > 0 and rec.summary.amount_matches["added"] == 0
+
+
+def test_live_log_replays_without_breaks():
+    """Real Open Poker messages (2026-12-19): street labels after the action,
+    all-ins reported with a zero contribution, snapshots after every action."""
+    from pathlib import Path
+    from pokerbot.openpoker.records import parse_log
+
+    path = Path(__file__).parent / "data" / "openpoker_live_2026-12-19.jsonl"
+    with open(path) as f:
+        rec = parse_log(f)
+    assert rec.summary.hands >= 4
+    assert rec.summary.broken == 0, rec.summary.reasons
+    assert rec.summary.rule_changes == []  # the default guesses held
+    allins = [a for r in rec.records for a in r["actions"] if a["action"] == "all_in"]
+    assert allins and all(a.get("added", 0) > 0 for a in allins)
