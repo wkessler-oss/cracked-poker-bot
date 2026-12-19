@@ -16,16 +16,27 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import urllib.request
 
 from .session import Session
 
 URL = "wss://openpoker.ai/ws"
+API = "https://api.openpoker.ai/api"
+
+
+def fetch_season_me(api_key: str, api: str = API, timeout: float = 10.0) -> dict:
+    """GET /season/me (score, chip_balance, chips_at_table, rebuys, rebuy_penalty, ...)."""
+    req = urllib.request.Request(f"{api}/season/me", headers={"Authorization": f"Bearer {api_key}",
+                                                             "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
 
 
 class Client:
     def __init__(self, session: Session, api_key: str, *, url: str = URL, think_seconds: float = 40.0,
                  max_hands: int | None = None, log_path: str | None = None, log=print,
-                 min_send_interval: float = 0.07):
+                 min_send_interval: float = 0.07, api: str | None = None,
+                 season_every: float = 1800.0, on_rules=None):
         if not api_key:
             raise ValueError("an API key is required")
         self.session = session
@@ -38,6 +49,33 @@ class Client:
         self._last_send = 0.0
         self.stopping = False
         self.decision_seconds: list[float] = []
+        self.api, self.season_every = api, season_every
+        self._last_season = -1e18
+        self.season_snapshots: list[dict] = []
+        self.on_rules = on_rules  # called with the session's rules when they change
+
+    async def season_snapshot(self) -> None:
+        """Log /season/me (at most every ``season_every`` seconds); never fails the session."""
+        if self.api is None or time.monotonic() - self._last_season < self.season_every:
+            return
+        self._last_season = time.monotonic()
+        try:
+            data = await asyncio.to_thread(fetch_season_me, self.api_key, self.api)
+        except Exception as e:  # network trouble must not stop play
+            self._record("note", {"type": "season_me_error", "error": repr(e)})
+            return
+        self.season_snapshots.append(data)
+        self._record("note", {"type": "season_me", "data": data})
+        self.log(f"season: score {data.get('score')}  balance {data.get('chip_balance')}  "
+                 f"at table {data.get('chips_at_table')}  rebuys {data.get('rebuys')}  "
+                 f"rebuy_penalty {data.get('rebuy_penalty')}  rank {data.get('rank')}")
+
+    def _drain_notes(self) -> None:
+        for n in self.session.notes:
+            self._record("note", n)
+            if n.get("type") == "rules_changed" and self.on_rules:
+                self.on_rules(dict(self.session.rules))
+        self.session.notes.clear()
 
     def _record(self, direction: str, msg: dict) -> None:
         if self.log_file:
@@ -102,6 +140,9 @@ class Client:
                     await self._send(ws, m)
                 if req is not None:
                     await self._send(ws, await self._decide(req))
+                self._drain_notes()
+                if msg.get("type") in ("connected", "hand_result"):
+                    await self.season_snapshot()
                 if msg.get("type") == "hand_result" and self.max_hands and \
                         self.session.stats.hands >= self.max_hands:
                     self.stopping = True

@@ -63,8 +63,11 @@ class Stats:
 
 class Session:
     def __init__(self, agent: TableAgent, *, buy_in: int = 2000, auto_rebuy: bool = True,
-                 seed: int = 0, log=None):
+                 seed: int = 0, log=None, rules: dict | None = None):
         self.agent = agent
+        # Table rules the docs leave open; replaced by whichever the server's messages fit.
+        self.rules = dict(DEFAULT_RULES, **(rules or {}))
+        self.notes: list[dict] = []  # replica breaks, rule changes, decisions: for the message log
         self.buy_in, self.auto_rebuy = buy_in, auto_rebuy
         self.rng = random.Random(seed)
         self.log = log or (lambda m: None)
@@ -81,7 +84,10 @@ class Session:
         self.broken = False
         self.agent_ready = False  # agent.new_hand called for this hand
         self.pending: Action | None = None  # our last sent action, until the server echoes it
-        self.history: list[dict] = []  # messages of the current hand, for the hand log
+        self.history: list[dict] = []  # messages of the current hand (and our sent actions)
+        self.hand_roster: dict[int, dict] = {}  # the roster as the hand started
+        self.agent_off = False  # the agent sat out the rest of this hand
+        self._replaying = False
 
     # ------------------------------------------------------------ outgoing
     def hello(self) -> list[dict]:
@@ -132,32 +138,35 @@ class Session:
         self.roster.pop(msg.get("seat"), None)
 
     def _on_hand_start(self, msg):
-        self._finish_hand()
-        self.hand_id = msg.get("hand_id")
-        self.history = [msg]
-        self.stats.hands += 1
+        if not self._replaying:
+            self._finish_hand()
+            self.hand_id = msg.get("hand_id")
+            self.history = [msg]
+            self.hand_roster = {k: dict(v) for k, v in self.roster.items()}
+            self.stats.hands += 1
+            self.agent_ready, self.agent_off = False, False
+            self.hole, self.board = None, []
         if msg.get("seat") is not None:
             self.my_seat = msg["seat"]
-        self.hole, self.board, self.broken = None, [], False
-        self.agent_ready, self.pending = False, None
+        self.broken, self.pending = False, None
         blinds = msg.get("blinds") or {}
         config = TableConfig(blinds.get("small_blind", 10), blinds.get("big_blind", 20))
         dealer = msg.get("dealer_seat")
-        seats = sorted(s for s, p in self.roster.items() if p.get("stack", 0) > 0)
+        roster = self.hand_roster
+        seats = sorted(s for s, p in roster.items() if p.get("stack", 0) > 0)
         if self.my_seat is not None and self.my_seat not in seats:
             seats = sorted(seats + [self.my_seat])
         self.state = None
         if dealer not in seats or not 2 <= len(seats) <= 6:
-            return self._break(f"dealer {dealer} or seats {seats} not usable")
-        i = seats.index(dealer)
-        order = seats[i:] + seats[:i]  # dealer first, then clockwise (increasing seat number)
-        # Dense seat d sits at order[d]; the dealer is dense seat 0.
+            return self._break(f"dealer {dealer} or seats {seats} not usable", rules=False)
+        # Dense seat d sits at order[d]; dense seat 0 is the button of the engine.
+        order = seat_order(seats, dealer, self.rules)
         self.dense = order
-        stacks = [self.roster[s]["stack"] if s in self.roster else self.buy_in for s in order]
+        stacks = [roster[s]["stack"] if s in roster else self.buy_in for s in order]
         try:
             self.state = TableState.new_hand(config, stacks, 0, [(-1, -1)] * len(order), (-1,) * 5)
         except ValueError as e:
-            return self._break(f"bad hand start: {e}")
+            return self._break(f"bad hand start: {e}", rules=False)
 
     def _on_hole_cards(self, msg):
         try:
@@ -165,19 +174,20 @@ class Session:
         except ValueError:
             self.hole = None
         if self.hole is None or len(self.hole) != 2:
-            self._break("bad hole cards")
+            self._break("bad hole cards", rules=False)
 
     def _on_community_cards(self, msg):
         try:
             cards = [card_from_str(c) for c in msg.get("cards", [])]
         except ValueError:
-            return self._break("bad community cards")
+            return self._break("bad community cards", rules=False)
         street = STREETS.get(msg.get("street"), 0)
         self._apply_pending()
-        if len(cards) == {1: 3, 2: 1, 3: 1}.get(street) and len(self.board) < {1: 3, 2: 4, 3: 5}[street]:
-            self.board += cards
-        elif len(cards) == {1: 3, 2: 4, 3: 5}.get(street):
-            self.board = cards
+        if not self._replaying:
+            if len(cards) == {1: 3, 2: 1, 3: 1}.get(street) and len(self.board) < {1: 3, 2: 4, 3: 5}[street]:
+                self.board += cards
+            elif len(cards) == {1: 3, 2: 4, 3: 5}.get(street):
+                self.board = cards
         if self.state is not None and not self.broken and self.state.street < street and not self.state.finished:
             self._break(f"board for street {street} while the replica is on {self.state.street}")
 
@@ -226,6 +236,10 @@ class Session:
             return self._break(f"seat {seat} stack {msg['stack']}, replica {s.remaining(d)}")
 
     def _on_your_turn(self, msg):
+        if self._replaying:
+            return self._check_turn(TurnRequest(msg.get("hand_id") or self.hand_id, msg.get("turn_token"),
+                                                msg.get("valid_actions", []), msg.get("pot", 0),
+                                                msg.get("players", [])))
         req = TurnRequest(msg.get("hand_id") or self.hand_id, msg.get("turn_token"),
                           msg.get("valid_actions", []), msg.get("pot", 0), msg.get("players", []))
         self._check_turn(req)
@@ -275,9 +289,11 @@ class Session:
         self._finish_hand()
 
     def _on_action_rejected(self, msg):
+        if self._replaying:
+            return
         self.stats.rejected += 1
         self.log(f"action rejected: {msg}")
-        self._break(f"rejected: {msg.get('code')}")
+        self._break(f"rejected: {msg.get('code')}", rules=False)
 
     def _on_table_closed(self, msg):
         self._finish_hand()
@@ -298,13 +314,58 @@ class Session:
         self.log(f"server error: {msg}")
 
     # ------------------------------------------------------------ checks
-    def _break(self, why: str):
-        if not self.broken:
-            self.broken = True
-            self.stats.broken_hands += 1
-            key = why.split(":")[0].split(" ")[0]
-            self.stats.reasons[key] = self.stats.reasons.get(key, 0) + 1
-            self.log(f"hand {self.hand_id}: replica abandoned ({why})")
+    def _break(self, why: str, rules: bool = True):
+        """The replica disagrees with the server.  If the disagreement could
+        come from a table rule (``rules``), replay the hand under the other
+        candidate rules first and keep the replica if one of them fits."""
+        if self.broken:
+            return
+        self.broken = True
+        if self._replaying:
+            return
+        if rules and self._try_other_rules(why):
+            return
+        self.stats.broken_hands += 1
+        key = why.split(":")[0].split(" ")[0]
+        self.stats.reasons[key] = self.stats.reasons.get(key, 0) + 1
+        self.notes.append({"type": "replica_break", "hand_id": self.hand_id, "reason": why})
+        self.log(f"hand {self.hand_id}: replica abandoned ({why})")
+
+    def _try_other_rules(self, why: str) -> bool:
+        current = dict(self.rules)
+        n = len(self.dense) if self.dense else len([p for p in self.hand_roster.values() if p.get("stack", 0) > 0])
+        for alt in candidate_rules(current, n):
+            self.rules = alt
+            if self._replay():
+                self.notes.append({"type": "rules_changed", "hand_id": self.hand_id, "from": current,
+                                   "to": alt, "evidence": why})
+                self.log(f"hand {self.hand_id}: table rules {current} -> {alt} ({why})")
+                if self.agent_ready:
+                    self.agent_off = True  # the agent saw a different seating this hand
+                return True
+        self.rules = current
+        self._replay()
+        self.broken = True
+        return False
+
+    def _replay(self) -> bool:
+        """Rebuild the current hand's replica from its messages; True if it holds."""
+        if not self.history or self.history[0].get("type") != "hand_start":
+            return False
+        self._replaying = True
+        try:
+            for m in self.history:
+                if m.get("type") == "_sent":
+                    self.pending = self._from_wire((m["action"], m.get("amount")))
+                    continue
+                handler = getattr(self, f"_on_{m.get('type')}", None)
+                if handler is not None and m.get("type") not in ("hand_result", "table_closed", "season_ended"):
+                    handler(m)
+                if self.broken:
+                    return False
+            return True
+        finally:
+            self._replaying = False
 
     def _check_turn(self, req: TurnRequest) -> None:
         s = self.state
@@ -328,7 +389,7 @@ class Session:
     def decide(self, req: TurnRequest) -> dict:
         action = None
         s = self.state
-        if not self.broken and s is not None and self.hole is not None:
+        if not self.broken and not self.agent_off and s is not None and self.hole is not None:
             d = s.to_act
             view = self._view(d)
             if not self.agent_ready:
@@ -340,15 +401,18 @@ class Session:
                     action = a
                     self.stats.agent_decisions += 1
                 else:
-                    self._break(f"agent chose illegal {a}")
+                    self._break(f"agent chose illegal {a}", rules=False)
             except Exception as e:  # never let a bug cost the 45 s timer
-                self._break(f"agent error: {e!r}")
+                self._break(f"agent error: {e!r}", rules=False)
         if action is None:
             self.stats.fallback_decisions += 1
             wire = self._fallback(req)
         else:
             wire = self._to_wire(req, action)
         self.pending = self._from_wire(wire)
+        self.history.append({"type": "_sent", "action": wire[0], "amount": wire[1]})
+        self.notes.append({"type": "decision", "hand_id": req.hand_id, "source":
+                           "fallback" if action is None else "agent", "action": wire[0], "amount": wire[1]})
         return self._message(req, wire)
 
     def _from_wire(self, wire: tuple[str, int | None]) -> Action | None:
@@ -422,6 +486,36 @@ class Session:
     def _finish_hand(self) -> None:
         self.hand_id = None
         self.state = None
+
+
+DEFAULT_RULES = {"clockwise_increasing": True, "heads_up_dealer_posts_sb": True}
+
+
+def seat_order(seats: list[int], dealer: int, rules: dict) -> list[int]:
+    """Seats in engine order: dense seat 0 is the engine's button (with 3+
+    players the dealer; heads-up the small blind), then the order of play."""
+    i = seats.index(dealer)
+    order = seats[i:] + seats[:i]  # dealer, then increasing seat numbers
+    if not rules.get("clockwise_increasing", True):
+        order = [order[0]] + order[1:][::-1]
+    if len(order) == 2 and not rules.get("heads_up_dealer_posts_sb", True):
+        order = order[::-1]  # the other player posts the small blind
+    return order
+
+
+def candidate_rules(current: dict, n: int) -> list[dict]:
+    """The other rule sets worth trying for an n-player hand."""
+    out = []
+    for cw in (True, False):
+        for hu in (True, False):
+            r = {"clockwise_increasing": cw, "heads_up_dealer_posts_sb": hu}
+            if n > 2 and hu != current.get("heads_up_dealer_posts_sb", True):
+                continue  # irrelevant with 3+ players
+            if n == 2 and cw != current.get("clockwise_increasing", True):
+                continue  # direction is irrelevant heads-up
+            if r != current:
+                out.append(r)
+    return out
 
 
 def _entry(valid: list[dict], name: str) -> dict | None:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import random
 import sys
@@ -23,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from pokerbot.multiway.agent import RingAgent  # noqa: E402
 from pokerbot.multiway.bots import EquityBot, RingCallBot, RingRandomBot  # noqa: E402
 from pokerbot.multiway.preflop import PreflopBlueprint  # noqa: E402
-from pokerbot.openpoker.client import URL, Client  # noqa: E402
+from pokerbot.openpoker.client import API, URL, Client  # noqa: E402
 from pokerbot.openpoker.mock import MockTable, serve  # noqa: E402
 from pokerbot.openpoker.session import Session  # noqa: E402
 from pokerbot.solver.blueprint import Blueprint  # noqa: E402
@@ -53,7 +54,7 @@ async def run_mock(args, agent) -> None:
     server, port, done = await serve(table, args.hands, api_key="mock")
     session = Session(agent, buy_in=args.buy_in, seed=rng.randrange(2**31), log=print)
     client = Client(session, "mock", url=f"ws://127.0.0.1:{port}", max_hands=args.hands,
-                    think_seconds=args.think_seconds, log_path=args.log)
+                    think_seconds=args.think_seconds, log_path=args.log, api=None)
     await client.run()
     res = await done
     server.close()
@@ -64,20 +65,41 @@ async def run_live(args, agent) -> None:
     key = os.environ.get("OPENPOKER_API_KEY")
     if not key:
         sys.exit("set OPENPOKER_API_KEY to play on Open Poker")
-    session = Session(agent, buy_in=args.buy_in, seed=random.randrange(2**31), log=print)
+    rules = load_rules(args.rules_file)
+    session = Session(agent, buy_in=args.buy_in, seed=random.randrange(2**31), log=print, rules=rules)
     client = Client(session, key, url=args.url, max_hands=args.hands, think_seconds=args.think_seconds,
-                    log_path=args.log)
+                    log_path=args.log, api=API, on_rules=lambda r: save_rules(args.rules_file, r))
     try:
         await client.run()
     finally:
         report(session, client, agent, None)
 
 
+def load_rules(path: str) -> dict | None:
+    """Table rules settled from live play by an earlier run (no secrets in this file)."""
+    try:
+        with open(path) as f:
+            rules = json.load(f)
+        print(f"table rules from {path}: {rules}")
+        return rules
+    except FileNotFoundError:
+        return None
+
+
+def save_rules(path: str, rules: dict) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(rules, f, indent=1)
+    print(f"table rules settled: {rules} (saved to {path})")
+
+
 def report(session, client, agent, net) -> None:
     st = session.stats
     d = sorted(client.decision_seconds)
+    rate = st.broken_hands / max(st.hands, 1)
     print(f"hands {st.hands}  agent decisions {st.agent_decisions}  fallback {st.fallback_decisions}  "
-          f"broken hands {st.broken_hands} {st.reasons}  rejected {st.rejected}")
+          f"replica breaks {st.broken_hands} ({rate:.1%}) {st.reasons}  rejected {st.rejected}")
+    print(f"table rules in use: {session.rules}")
     if d:
         print(f"decision seconds: median {d[len(d) // 2]:.2f}  max {d[-1]:.2f}")
     print(f"agent: preflop lost {agent.preflop_lost}  heads-up solves {agent.hu_solves}  "
@@ -94,7 +116,10 @@ def main() -> None:
     p.add_argument("--preflop-dir", default="checkpoints/preflop")
     p.add_argument("--stack-bb", type=int, default=100)
     p.add_argument("--hu-blueprint", default="checkpoints/medium500")
-    p.add_argument("--search-seconds", type=float, default=10.0, help="hard limit per solved decision")
+    p.add_argument("--search-seconds", type=float, default=4.0,
+                   help="hard limit per solved decision (keep the slowest decision under 5 s)")
+    p.add_argument("--rules-file", default="logs/openpoker_rules.json",
+                   help="table rules settled from live play, loaded at start and updated when they change")
     p.add_argument("--think-seconds", type=float, default=40.0, help="backstop per decision (server: 45 s)")
     p.add_argument("--url", default=URL)
     p.add_argument("--log", default=None, help="append every message to this JSON-lines file")

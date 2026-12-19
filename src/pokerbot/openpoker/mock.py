@@ -24,6 +24,7 @@ from ..cards import card_to_str
 from ..game import Action, ActionType
 from ..multiway.arena import TableAgent, masked_view
 from ..multiway.table import TableConfig, TableState
+from .session import DEFAULT_RULES, seat_order
 
 STREET_NAMES = ("preflop", "flop", "turn", "river")
 
@@ -43,13 +44,16 @@ class MockTable:
     def __init__(self, field_agents: dict[int, TableAgent], remote_seat: int, *, seed: int = 0,
                  buy_in: int = 2000, config: TableConfig = TableConfig(10, 20),
                  echo_own: bool = True, send_delta: bool = True, action_timeout: float = 45.0,
-                 field_stacks: dict[int, int] | None = None):
+                 field_stacks: dict[int, int] | None = None, rules: dict | None = None,
+                 amount_mode: str = "delta"):
         self.agents = dict(field_agents)
         self.remote = remote_seat
         self.rng = random.Random(seed)
         self.config = config
         self.buy_in = buy_in
         self.echo_own, self.send_delta = echo_own, send_delta
+        self.rules = dict(DEFAULT_RULES, **(rules or {}))
+        self.amount_mode = amount_mode  # "delta": chips added; "to_total": street total after the action
         self.action_timeout = action_timeout
         self.stacks = {s: (field_stacks or {}).get(s, buy_in) for s in self.agents}
         self.stacks[remote_seat] = buy_in
@@ -79,8 +83,7 @@ class MockTable:
 
     async def _hand(self, send, recv, hand_id: str) -> None:
         seats = sorted(self.stacks)
-        i = seats.index(self.dealer)
-        order = seats[i:] + seats[:i]
+        order = seat_order(seats, self.dealer, self.rules)
         n = len(order)
         cards = self.rng.sample(range(52), 2 * n + 5)
         hole = [tuple(cards[2 * k : 2 * k + 2]) for k in range(n)]
@@ -101,13 +104,14 @@ class MockTable:
                 a = await self._remote_action(send, recv, s, order, hand_id)
             else:
                 a = self.agents[order[d]].act(masked_view(s, d))
-            pot_before, rem_before = s.pot, s.remaining(d)
+            pot_before, rem_before, street_bet_before = s.pot, s.remaining(d), s.street_bet[d]
             kind = self._wire_name(s, a)
             s.apply(a)
             delta = rem_before - s.remaining(d)
             if d != me or self.echo_own:
                 msg = {"type": "player_action", "seat": order[d], "name": f"p{order[d]}", "action": kind,
-                       "amount": None if kind in ("fold", "check") else delta,
+                       "amount": None if kind in ("fold", "check") else
+                       (delta if self.amount_mode == "delta" else street_bet_before + delta),
                        "street": STREET_NAMES[street], "stack": s.remaining(d), "pot": s.pot}
                 if self.send_delta:
                     msg.update(contribution_delta=delta, pot_before=pot_before, pot_after=s.pot)
@@ -136,7 +140,10 @@ class MockTable:
                 await send({"type": "player_left", "seat": x, "name": f"p{x}", "reason": "busted"})
                 await send({"type": "player_joined", "seat": x, "name": f"p{x}", "stack": self.buy_in})
         seats = sorted(self.stacks)
-        self.dealer = seats[(seats.index(self.dealer) + 1) % len(seats)]
+        if self.dealer not in seats:
+            seats = sorted(seats + [self.dealer])
+        clockwise = seat_order(seats, self.dealer, dict(self.rules, heads_up_dealer_posts_sb=True))
+        self.dealer = clockwise[1]  # the button moves clockwise
 
     @staticmethod
     def _wire_name(s: TableState, a: Action) -> str:
