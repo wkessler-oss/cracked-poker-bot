@@ -1,0 +1,206 @@
+"""Local replicas of Open Poker's built-in strategy templates, and an LLM-ish bot.
+
+Open Poker ships six templates (The Shark, The Rock, The Gambler, The
+Bluffer, GTO Lite, Calling Station) but publishes none of their parameters,
+so these are our reading of the names: one parametrized ``TemplateBot``
+whose knobs are the usual style dimensions, with a setting per template.
+They are a test field to measure against, meant to be refitted to the stats
+of live opponents (``opponents/``) once there is enough data.
+
+Decisions:
+
+* Preflop, by the hand's rank among the 169 classes (equity vs a random
+  hand; 1 = aces): first in, raise the top ``pfr`` and limp down to
+  ``vpip`` (if it limps); facing one raise, 3-bet the top ``three_bet`` and
+  call down to ``call_raise`` (tighter as the raise grows); facing more,
+  4-bet/shove the top ``four_bet`` and call down to ``call_3bet``.
+* After the flop, by hand strength (equity vs a random hand over the
+  runouts, ``strength.py``), raised by ``multiway_tax`` per extra opponent:
+  checked to, bet at ``value`` or bluff with probability ``bluff``; facing
+  a bet of f pot, raise at ``raise_at``, call at ``call_base + call_slope *
+  f``, bluff-raise with ``bluff_raise``, else fold.
+* Sizes: a pot fraction drawn from ``sizes`` (``shove`` chance of all-in
+  instead).  ``noise`` is the share of decisions taken at random.
+
+All randomness comes from Python's ``random`` (seeded per bot).
+"""
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass, replace
+from functools import lru_cache
+
+from ..abstraction.isomorphism import hole_index, preflop_class
+from ..game import Action
+from .arena import TableAgent
+from .strength import board_strength
+from .table import PREFLOP, TableState
+
+
+@lru_cache(maxsize=1)
+def preflop_rank() -> list[float]:
+    """Rank in [0, 1] of each of the 169 preflop classes by equity vs one
+    random hand (1 = the strongest), weighted by combo counts."""
+    from .equity import equity
+
+    rng = random.Random(0)
+    rep, combos = {}, {}
+    for a in range(52):
+        for b in range(a + 1, 52):
+            c = preflop_class(a, b)
+            rep.setdefault(c, (a, b))
+            combos[c] = combos.get(c, 0) + 1
+    eq = {c: equity(h, (), [None], 3000, rng) for c, h in rep.items()}
+    order = sorted(eq, key=eq.get)  # weakest first
+    rank, seen, total = [0.0] * 169, 0, sum(combos.values())
+    for c in order:
+        seen += combos[c]
+        rank[c] = seen / total  # share of combos at or below this class
+    return rank
+
+
+@dataclass(frozen=True)
+class Style:
+    vpip: float = 0.25
+    pfr: float = 0.18
+    limp: bool = False
+    open_bb: float = 2.5  # open size in big blinds (+1 per limper)
+    three_bet: float = 0.07
+    call_raise: float = 0.14
+    four_bet: float = 0.025
+    call_3bet: float = 0.06
+    value: float = 0.62
+    bluff: float = 0.12
+    raise_at: float = 0.85
+    call_base: float = 0.45
+    call_slope: float = 0.10
+    bluff_raise: float = 0.03
+    multiway_tax: float = 0.04
+    sizes: tuple = (0.66,)
+    shove: float = 0.0
+    noise: float = 0.0
+
+
+TEMPLATES = {
+    "shark": Style(),
+    "rock": Style(vpip=0.13, pfr=0.10, three_bet=0.03, call_raise=0.07, four_bet=0.015, call_3bet=0.03,
+                  value=0.72, bluff=0.03, raise_at=0.9, call_base=0.6, bluff_raise=0.0, sizes=(0.5,)),
+    "gambler": Style(vpip=0.55, pfr=0.32, limp=True, open_bb=3.0, three_bet=0.15, call_raise=0.35,
+                     four_bet=0.06, call_3bet=0.2, value=0.5, bluff=0.3, raise_at=0.7, call_base=0.3,
+                     call_slope=0.05, bluff_raise=0.1, multiway_tax=0.0, sizes=(0.75, 1.0, 1.5), shove=0.05),
+    "bluffer": Style(vpip=0.35, pfr=0.25, three_bet=0.12, call_raise=0.15, four_bet=0.04, value=0.6,
+                     bluff=0.4, raise_at=0.8, call_base=0.5, bluff_raise=0.1, sizes=(0.75, 1.0)),
+    "gto_lite": Style(vpip=0.26, pfr=0.2, three_bet=0.09, call_raise=0.15, value=0.6, bluff=0.2,
+                      raise_at=0.85, call_base=0.42, call_slope=0.08, sizes=(0.33, 0.75)),
+    "calling_station": Style(vpip=0.55, pfr=0.05, limp=True, three_bet=0.01, call_raise=0.45, four_bet=0.01,
+                             call_3bet=0.3, value=0.75, bluff=0.02, raise_at=0.95, call_base=0.15,
+                             call_slope=0.05, bluff_raise=0.0, multiway_tax=0.0, sizes=(0.5,)),
+    # Not a template: what an LLM-driven bot tends to look like (inconsistent sizes,
+    # too many calls, the occasional big bluff, some random decisions).
+    "llmish": Style(vpip=0.4, pfr=0.15, limp=True, three_bet=0.05, call_raise=0.3, call_3bet=0.15,
+                    value=0.58, bluff=0.08, raise_at=0.82, call_base=0.3, call_slope=0.05, bluff_raise=0.02,
+                    sizes=(0.25, 0.5, 0.8, 1.2, 2.0), shove=0.03, noise=0.05),
+}
+
+
+class TemplateBot(TableAgent):
+    def __init__(self, style: Style | str, seed: int = 0, name: str | None = None):
+        self.style = TEMPLATES[style] if isinstance(style, str) else style
+        self.name = name or (style if isinstance(style, str) else "template")
+        self.rng = random.Random(seed)
+
+    # ------------------------------------------------------------ helpers
+    def _raise(self, view: TableState, target: float) -> Action:
+        b = view.raise_bounds()
+        if b is None:
+            return Action.call()
+        return Action.raise_to(int(min(max(round(target), b[0]), b[1])))
+
+    def _size(self, view: TableState) -> Action:
+        st = self.style
+        b = view.raise_bounds()
+        if b is None:
+            return Action.call()
+        if st.shove and self.rng.random() < st.shove:
+            return Action.raise_to(b[1])
+        f = self.rng.choice(st.sizes)
+        return self._raise(view, view.max_bet() + f * (view.pot + view.to_call()))
+
+    def _fold(self, view: TableState) -> Action:
+        return Action.fold() if view.can_fold() else Action.call()
+
+    # ------------------------------------------------------------ acting
+    def act(self, view: TableState) -> Action:
+        st = self.style
+        if st.noise and self.rng.random() < st.noise:
+            return self._random(view)
+        if view.street == PREFLOP:
+            return self._preflop(view)
+        return self._postflop(view)
+
+    def _random(self, view: TableState) -> Action:
+        r = self.rng.random()
+        if r < 0.3 and view.to_call() > 0:
+            return Action.fold()
+        if r < 0.75 or view.raise_bounds() is None:
+            return Action.call()
+        return self._size(view)
+
+    def _preflop(self, view: TableState) -> Action:
+        st = self.style
+        r = preflop_rank()[preflop_class(*view.hole[self.seat])]
+        raises = sum(1 for _, a in view.history[PREFLOP] if a.amount and a.kind.name == "RAISE")
+        bb = view.config.big_blind
+        if raises == 0:
+            limpers = sum(1 for _, a in view.history[PREFLOP] if a.kind.name == "CALL")
+            if r >= 1 - st.pfr:
+                return self._raise(view, (st.open_bb + limpers) * bb)
+            if r >= 1 - st.vpip and (st.limp or view.to_call() == 0):
+                return Action.call()
+            return self._fold(view)
+        if raises == 1:
+            size_bb = view.max_bet() / bb
+            tighten = max(0.0, (size_bb - 3.0) * 0.02)  # bigger opens get fewer calls
+            if r >= 1 - st.three_bet:
+                return self._raise(view, 3 * view.max_bet())
+            if r >= 1 - max(st.call_raise - tighten, st.three_bet):
+                return Action.call()
+            return self._fold(view)
+        if r >= 1 - st.four_bet:
+            b = view.raise_bounds()
+            return Action.raise_to(b[1]) if b else Action.call()
+        if r >= 1 - st.call_3bet:
+            return Action.call()
+        return self._fold(view)
+
+    def _postflop(self, view: TableState) -> Action:
+        st = self.style
+        e = board_strength(tuple(view.visible_board()))[hole_index(*view.hole[self.seat])]
+        extra = max(len(view.in_hand()) - 2, 0)
+        need = lambda t: min(t + st.multiway_tax * extra, 0.99)
+        to_call = view.to_call()
+        if to_call == 0:
+            if e >= need(st.value) or self.rng.random() < st.bluff:
+                return self._size(view)
+            return Action.call()
+        f = to_call / max(view.pot, 1)
+        if e >= need(st.raise_at) or self.rng.random() < st.bluff_raise:
+            return self._size(view)
+        if e >= need(st.call_base + st.call_slope * min(f, 3.0)):
+            return Action.call()
+        return self._fold(view)
+
+
+LLMISH = "llmish"
+TEMPLATE_NAMES = tuple(n for n in TEMPLATES if n != LLMISH)  # the six real templates
+
+
+def template_field(names, seed: int = 0) -> list[TemplateBot]:
+    """Bots for a list of template names (seeds drawn from one Python RNG)."""
+    rng = random.Random(seed)
+    return [TemplateBot(n, seed=rng.randrange(2**31)) for n in names]
+
+
+def with_params(name: str, **changes) -> Style:
+    """A template with some parameters changed (for fitting to live stats)."""
+    return replace(TEMPLATES[name], **changes)

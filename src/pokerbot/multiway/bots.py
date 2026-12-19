@@ -168,3 +168,8 @@ class ShoveBot(TableAgent):
         if to_call == 0 or ehs >= self.call_at:
             return Action.call()
         return Action.fold()
+
+
+# The Open Poker template replicas live in templates.py; re-exported here so
+# every test bot can be imported from one place.
+from .templates import TEMPLATES, LLMISH, TemplateBot, template_field  # noqa: E402,F401

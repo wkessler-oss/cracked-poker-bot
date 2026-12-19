@@ -9,7 +9,9 @@ rotation: every deal is played n times, the hero taking each seat in turn
 while the cards stay with the seats, so over a deal the hero holds every
 seat's cards in every position.  The score is the hero's mbb per hand
 (averaged over the rotations of a deal) with a 95% interval over deals.
-Stacks are reset each hand.
+Stacks are reset each hand.  With ``pick`` the field is a pool: each deal
+draws ``pick`` of its agents in random order (a separate RNG, so the cards
+match a run without it).
 """
 from __future__ import annotations
 
@@ -64,9 +66,11 @@ class RingResult:
 
 
 def ring_match(hero: TableAgent, field_agents: list[TableAgent], deals: int, seed: int = 0,
-               stack_bb: int = 100, config: TableConfig = TableConfig()) -> RingResult:
-    n = len(field_agents) + 1
+               stack_bb: int = 100, config: TableConfig = TableConfig(),
+               pick: int | None = None) -> RingResult:
+    n = (pick or len(field_agents)) + 1
     rng = random.Random(seed)
+    pick_rng = random.Random(f"pick-{seed}")
     per_deal = np.empty(deals)
     stacks = [stack_bb * config.big_blind] * n
     t0 = time.perf_counter()
@@ -74,9 +78,10 @@ def ring_match(hero: TableAgent, field_agents: list[TableAgent], deals: int, see
         cards = rng.sample(range(52), 2 * n + 5)
         hole = [tuple(cards[2 * i : 2 * i + 2]) for i in range(n)]
         board = tuple(cards[2 * n :])
+        table = pick_rng.sample(field_agents, pick) if pick else field_agents
         total = 0
         for r in range(n):
-            seats = list(field_agents)
+            seats = list(table)
             seats.insert(r, hero)
             total += play_ring_hand(seats, stacks, 0, hole, board, config)[r]
         per_deal[d] = total / n
