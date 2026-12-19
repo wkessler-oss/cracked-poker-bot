@@ -167,11 +167,12 @@ class _MaxRaiser(RingAgent):
         return p
 
 
-@pytest.mark.parametrize("safe", [False, True])
-def test_pf_safe_caps_a_deep_all_in(preflop3, small_blueprint, safe):
-    """200bb deep, the tree's (100bb) all-in is a raise to 100bb with pf_safe."""
+@pytest.mark.parametrize("flags,capped", [({}, False), ({"pf_safe": True}, True), ({"pf_deep_cap": True}, True),
+                                          ({"pf_purify": True, "pf_rank": True}, False)])
+def test_pf_safe_caps_a_deep_all_in(preflop3, small_blueprint, flags, capped):
+    """200bb deep, the tree's (100bb) all-in is a raise to 100bb with pf_deep_cap."""
     agents = [_MaxRaiser({3: preflop3}, small_blueprint, seed=i, search_seconds=None, search_iters=5,
-                         equity_samples=20, pf_safe=safe) for i in range(3)]
+                         equity_samples=20, **flags) for i in range(3)]
     rng = random.Random(3)
     cards = rng.sample(range(52), 11)
     hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
@@ -184,4 +185,14 @@ def test_pf_safe_caps_a_deep_all_in(preflop3, small_blueprint, safe):
         if a.amount:
             biggest = max(biggest, a.amount)
         s.apply(a)
-    assert biggest == (2000 if safe else 4000)
+    assert biggest == (2000 if capped else 4000)
+
+
+def test_pf_purify_alone_only_drops_rare_actions(preflop3):
+    agent = RingAgent({3: preflop3}, None, seed=1, pf_purify=True)
+    agent.new_hand(0, 3, 0)
+    for node in _decision_nodes(preflop3, 20):
+        for hole in ((0, 1), (48, 49), (12, 33)):
+            raw = preflop3.strategy(node, preflop_class(*hole))
+            kept = np.where(raw >= PF_PURIFY, raw, 0.0)
+            np.testing.assert_allclose(agent._pf_probs(node, hole), kept / kept.sum())
