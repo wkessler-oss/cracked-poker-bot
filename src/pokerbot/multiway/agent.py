@@ -48,6 +48,7 @@ from ..search.subgame import Subgame
 from .arena import TableAgent
 from .equity import equity
 from .preflop import DECISION, PreflopBlueprint
+from .strength import action_likelihood, board_strength, range_percentile
 from .table import FLOP, PREFLOP, RIVER, TableConfig, TableState
 
 NUM_HOLES = len(HOLE_CARDS)
@@ -94,13 +95,14 @@ class RingAgent(TableAgent):
     def __init__(self, preflop: dict[int, PreflopBlueprint], hu_blueprint, seed: int = 0, *,
                  search_seconds: float | None = 5.0, search_iters: int = 100_000, k_cont: int = 4,
                  runouts: int = 1, equity_samples: int = 300, time_margin: float | None = None,
-                 name: str = "ring-agent"):
+                 multiway_reads: bool = False, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
         self.rng = random.Random(seed)
         self.search_seconds, self.search_iters = search_seconds, search_iters
         self.k_cont, self.runouts = k_cont, runouts
         self.equity_samples = equity_samples
+        self.multiway_reads = multiway_reads  # narrow ranges from post-flop actions in 3+ player pots
         if search_seconds is not None and time_margin is None:
             time_margin = max(0.05, 0.05 * search_seconds)
         self.time_margin = time_margin or 0.0
@@ -156,6 +158,7 @@ class RingAgent(TableAgent):
         if self.real is None:
             self.real = TableState.new_hand(view.config, view.stacks, view.button,
                                             [(-1, -1)] * view.n, (-1,) * 5)
+        self._board = view.board
         flat = [(st, s, a) for st, h in enumerate(view.history) for s, a in h]
         for st, s, a in flat[self.seen :]:
             if s != self.seat:
@@ -171,9 +174,13 @@ class RingAgent(TableAgent):
             else:
                 self._pf_advance(seat, e)
             return
+        if self._players_at_start(street) >= 3:
+            if self.multiway_reads:
+                self._read_multiway(street, seat, a)
+            return
         hu = self.hu
         if hu is None or hu.street != street:
-            return  # multiway, or a street the agent has not reached a decision on yet
+            return  # a heads-up street the agent has not reached a decision on yet
         ha = hu.to_hu(self.real, seat, a)
         if self.sub is not None:
             t, n = self.sub.tree, self.sub_node
@@ -187,6 +194,33 @@ class RingAgent(TableAgent):
             else:
                 self.sub = None
         hu.state.apply(ha)
+
+    def _players_at_start(self, street: int) -> int:
+        folded = sum(1 for st in range(street) for _, a in self.real.history[st] if a.kind == ActionType.FOLD)
+        return self.n - folded
+
+    def _read_multiway(self, street: int, seat: int, a: Action) -> None:
+        """Narrow a player's range from a post-flop action in a 3+ player pot
+        (generic strength model, ``multiway/strength.py``)."""
+        board = tuple(c for c in self._board[: street + 2] if c >= 0)
+        if len(board) != street + 2 or a.kind == ActionType.FOLD:
+            return
+        real = self.real
+        to_call = real.to_call(seat)
+        if a.kind == ActionType.CALL:
+            kind = "call" if to_call > 0 else "check"
+            frac = to_call / max(real.pot, 1)
+            facing = False
+        else:
+            kind = "bet"
+            frac = (a.amount - real.max_bet()) / max(real.pot + to_call, 1)
+            facing = real.max_bet() > 0
+        strength = board_strength(board)
+        w = self.beliefs[seat]
+        q = range_percentile(strength, w)
+        new = w * action_likelihood(q, kind, frac, facing)
+        if new[strength >= 0].sum() > 0:
+            self.beliefs[seat] = new
 
     # ------------------------------------------------------------ preflop
     def _pf_table(self, node: int) -> np.ndarray:
