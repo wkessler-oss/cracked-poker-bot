@@ -48,3 +48,16 @@ def test_a_silent_child_is_stopped_and_restarted(tmp_path):
     assert sup.restarts == 1
     assert any("log silent" in x for x in lines)
     assert sup.child.poll() is not None  # nothing left running
+
+
+def test_a_child_that_finishes_on_purpose_is_not_restarted(tmp_path):
+    log = tmp_path / "bot.jsonl"
+    script = tmp_path / "child.py"
+    script.write_text("import sys\nsys.exit(3)\n")
+    lines = []
+    sup = supervise.Supervisor([sys.executable, str(script)], log, heartbeat=tmp_path / "hb.json",
+                               summary=tmp_path / "days.jsonl", min_wait=0.1, max_wait=0.2, tick=0.2,
+                               max_restarts=3, done_code=3, out=lines.append)
+    sup.run()
+    assert sup.restarts == 0
+    assert any("not restarting" in m for m in lines)

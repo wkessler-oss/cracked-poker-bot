@@ -103,12 +103,14 @@ class Day:
 class Supervisor:
     def __init__(self, cmd: list[str], log: Path, *, heartbeat: Path, summary: Path, stall_minutes: float = 15.0,
                  min_wait: float = 10.0, max_wait: float = 300.0, healthy_after: float = 600.0,
-                 tick: float = 60.0, max_restarts: int | None = None, out=print):
+                 tick: float = 60.0, max_restarts: int | None = None, done_code: int | None = None,
+                 out=print):
         self.cmd, self.log = cmd, log
         self.heartbeat, self.summary_path = heartbeat, summary
         self.stall = stall_minutes * 60
         self.min_wait, self.max_wait, self.healthy_after = min_wait, max_wait, healthy_after
         self.tick, self.max_restarts = tick, max_restarts
+        self.done_code = done_code  # a child exit with this code means "finished": no restart
         self.out = out
         self.tail = LogTail(log)
         self.day = Day(_today(), None)
@@ -154,6 +156,9 @@ class Supervisor:
             if self.child.poll() is not None:
                 ran = time.monotonic() - self.child_started
                 self.out(f"[supervise] child exited with {self.child.returncode} after {ran / 60:.1f} min")
+                if self.done_code is not None and self.child.returncode == self.done_code:
+                    self.out("[supervise] the child finished on purpose: not restarting")
+                    break
                 if self.max_restarts is not None and self.restarts >= self.max_restarts:
                     break
                 wait = self.min_wait if ran >= self.healthy_after else wait
@@ -221,13 +226,15 @@ def main() -> None:
     p.add_argument("--heartbeat", default="logs/heartbeat.json")
     p.add_argument("--summary", default="logs/daily_summary.jsonl")
     p.add_argument("--stall-minutes", type=float, default=15.0)
+    p.add_argument("--done-code", type=int, default=None,
+                   help="a child exit code that means it finished on purpose (no restart)")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="-- then the command to keep running")
     args = p.parse_args()
     cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
     if not cmd:
         sys.exit("give the command to run after --")
     sup = Supervisor(cmd, Path(args.log), heartbeat=Path(args.heartbeat), summary=Path(args.summary),
-                     stall_minutes=args.stall_minutes)
+                     stall_minutes=args.stall_minutes, done_code=args.done_code)
 
     def stop(*_):
         sup.stopping = True

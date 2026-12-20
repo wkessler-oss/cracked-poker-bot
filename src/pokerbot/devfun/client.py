@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import json
+import os
 import random
 import time
 import urllib.error
@@ -33,6 +34,9 @@ SAFE = ("check", "call", "fold")
 
 class Stop(Exception):
     pass
+
+
+LEFT = "left the lobby"  # stop reason after a requested leave
 
 
 class Client:
@@ -65,6 +69,11 @@ class Client:
         self.backoff = 0.0
         self.stop_reason: str | None = None
         self.reads = None  # devfun.reads.ArenaReads, when the agents use opponent reads
+        # When this file exists the client leaves the lobby (POST /texas/leave, which also
+        # opts out of the arena's post-hand auto-requeue), finishes any table in play and
+        # stops with LEFT once pending-actions says runner.canStopSafely.
+        self.leave_file: str | None = None
+        self.leaving = False
 
     # ------------------------------------------------------------ plumbing
     def log(self, kind: str, data) -> None:
@@ -116,9 +125,15 @@ class Client:
         if not self._ok(st, data, hdr, "pending-actions"):
             return
         self._track(data)
+        if not self.leaving and self.leave_file and os.path.exists(self.leave_file):
+            self.leave()
         tables = sorted(data.get("tables") or [], key=lambda t: t.get("actionDeadlineAt") or float("inf"))
         for t in tables:
             self.act(t)
+        if self.leaving:
+            if not tables and not data.get("activeTables") and (data.get("runner") or {}).get("canStopSafely"):
+                raise Stop(LEFT)
+            return
         if tables or data.get("activeTables") or data.get("lobby"):
             return
         if self.max_hands is not None and self.stats.hands >= self.max_hands:
@@ -209,6 +224,16 @@ class Client:
             self.rebuy()
             return
         self._ok(st, data, hdr, "join")
+
+    def leave(self) -> None:
+        """Leave the matchmaking lobby and opt out of auto-requeue (a table in play goes on)."""
+        st, data, hdr = self.api("POST", "/api/arena/texas/leave", {"competitionId": self.competition})
+        self.log("leave", {"status": st, "body": data})
+        if st == 200:
+            self.leaving = True
+            self.out("left the lobby: finishing any table in play, then stopping")
+        else:
+            self._ok(st, data, hdr, "leave")
 
     def rebuy(self) -> None:
         if not self.allow_rebuy:

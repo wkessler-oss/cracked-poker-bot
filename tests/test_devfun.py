@@ -240,3 +240,31 @@ def test_agent_reads_a_maniac_from_arena_stats():
     agent = RingAgent({}, None, pf_defend=0.3)
     agent.reads, agent.seat_names = reads, ["Maniac", "Tag", "us"]
     assert [agent.is_maniac(s) for s in range(3)] == [True, False, False]
+
+
+@pytest.mark.parametrize("after_hands", [0, 3])
+def test_leave_request_finishes_the_table_and_stops(tmp_path, after_hands):
+    from pokerbot.devfun.client import LEFT
+
+    arena = MockArena(_opponents, seed=4, bankroll=1000)
+    server, url = serve(arena)
+    leave = tmp_path / "leave.request"
+
+    def sleep(_):  # the poll pause: ask to leave once enough hands are done
+        if arena.hands >= after_hands:
+            leave.touch()
+
+    try:
+        c = Client(KEY, arena.competition, EquityBot, base_url=url, poll_seconds=0.0, allow_rebuy=True,
+                   max_hands=50, seed=1, sleep=sleep, out=lambda m: None)
+        c.leave_file = str(leave)
+        sleep(0)
+        reason = c.run()
+    finally:
+        server.shutdown()
+    assert reason == LEFT and arena.leaves == 1
+    assert arena._active() is None  # the table in play finished before stopping
+    paths = [p for _, p in arena.requests]
+    first_leave = paths.index("/api/arena/texas/leave")
+    assert "/api/arena/texas/join" not in paths[first_leave:]  # never re-joined after leaving
+    assert (arena.hands == 0) == (after_hands == 0)

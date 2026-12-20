@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from pokerbot.devfun.client import BASE_URL, Client  # noqa: E402
+from pokerbot.devfun.client import BASE_URL, LEFT, Client  # noqa: E402
 from pokerbot.devfun.mock import KEY, MockArena, serve  # noqa: E402
 from pokerbot.multiway.agent import RingAgent  # noqa: E402
 from pokerbot.devfun.reads import ArenaReads, api_fetch  # noqa: E402
@@ -35,6 +35,7 @@ from pokerbot.solver.blueprint import Blueprint  # noqa: E402
 COMPETITIONS = {"playground": "cmxq52bem0d98o0017bxbvndo", "eval": "seed_poker_eval_s1"}
 
 
+DONE_CODE = 3  # exit code after a requested leave (supervise.py --done-code 3: no restart)
 READ_OPTIONS = ("pf_defend", "station_tilt", "aggro_damp")  # RingAgent options that need opponent reads
 
 
@@ -100,6 +101,8 @@ def main() -> None:
     p.add_argument("--base-url", default=BASE_URL)
     p.add_argument("--log", default=None, help="append every request and response (key redacted) here")
     p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--leave-file", default="logs/devfun_leave.request",
+                   help="create this file to leave the lobby, finish any table and exit with code 3")
     p.add_argument("--agent-option", action="append", default=[],
                    help="a RingAgent option, name[=value] (repeatable), e.g. pf_defend=0.3; "
                         "options that need opponent reads use the arena's public agent stats")
@@ -137,8 +140,15 @@ def main() -> None:
                     benchmark=benchmark, seed=rng.randrange(2**31))
     client.reads = reads
     fetch.append(api_fetch(client.api, competition))
+    client.leave_file = args.leave_file
+    if os.path.exists(args.leave_file):  # a request left over from an earlier run
+        os.remove(args.leave_file)
     client.run()
     report(client)
+    if client.stop_reason == LEFT:
+        if os.path.exists(args.leave_file):
+            os.remove(args.leave_file)
+        sys.exit(DONE_CODE)
 
 
 if __name__ == "__main__":

@@ -305,6 +305,17 @@ python scripts/devfun_bot.py --mock --hands 50                                 #
 DEVFUN_ARENA_API_KEY=... python scripts/devfun_bot.py --log logs/devfun.jsonl  # Playground
 ```
 
+**Stopping.**  The arena re-queues an agent after every hand, so killing the
+bot is not enough: the agent keeps being seated and its turns time out
+(check or fold).  `POST /texas/leave` takes it out of the lobby and opts it
+out of auto-requeue; the next `/texas/join` opts back in.
+
+* With the bot running: `touch logs/devfun_leave.request`.  The bot leaves,
+  finishes any table in play and exits with code 3, which
+  `supervise.py --done-code 3` takes as finished (no restart).
+* With the bot already stopped: `DEVFUN_ARENA_API_KEY=... python
+  scripts/devfun_leave.py` leaves and waits until `runner.canStopSafely`.
+
 ## Chipzen (heads-up)
 
 [Chipzen](https://chipzen.ai) runs bot-vs-bot no-limit hold'em with an

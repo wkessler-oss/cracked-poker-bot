@@ -1,7 +1,7 @@
 """A local stand-in for the DevFun Arena poker API (tests and dry runs).
 
 Implements the endpoints the client uses (``/texas/join``,
-``/texas/pending-actions?competitionId=``, ``/texas/action``, ``/texas/rebuy``,
+``/texas/pending-actions?competitionId=``, ``/texas/action``, ``/texas/rebuy``, ``/texas/leave``,
 and with ``benchmark_hands`` the Eval endpoints ``/texas/benchmark/start``
 and ``/texas/benchmark/status``) with the
 shapes of ``GET /api/arena/__introspection``: one hand per table, the latest
@@ -238,6 +238,7 @@ class MockArena:
         self.tables: list[_Table] = []
         self.joined = False
         self.rebuys = 0
+        self.leaves = 0
         self.hands = 0
         self.net: list[int] = []
         self.requests: list[tuple[str, str]] = []
@@ -356,6 +357,11 @@ class MockArena:
                 if t.bench:
                     self._bench_update()
                 return 200, {"table": snap, "participant": self.participant()}
+            if method == "POST" and path == "/api/arena/texas/leave":
+                if body.get("competitionId") != self.competition:
+                    return 404, {"error": "competition not found"}
+                self.leaves += 1
+                return 200, {"left": False, "lobby": None}  # the mock seats on join: never queued
             if method == "POST" and path == "/api/arena/texas/rebuy":
                 if not self.free_rebuy:
                     return 402, {"error": "payment required", "paymentReference": "ref_mock"}
