@@ -255,3 +255,18 @@ def test_a_new_table_restarts_the_sequence_numbers():
     s.handle({"type": "hand_start", "table_id": "B", "table_seq": 41, "stream": "event", "hand_id": "h2",
               "seat": 3, "dealer_seat": 2, "blinds": {"small_blind": 10, "big_blind": 20}})
     assert s.hand_id == "h2" and s.state is not None and s.table_id == "B"
+
+
+def test_a_disconnected_seat_with_chips_is_not_dealt_in():
+    """Live 2026-12-20: a disconnected player kept his seat and chips but was not
+    dealt; counting him put the blinds and the order of play one seat off (18
+    broken hands).  The first snapshot's in_hand flags decide who was dealt."""
+    from pathlib import Path
+    from pokerbot.openpoker.records import parse_log
+
+    path = Path(__file__).parent / "data" / "openpoker_disconnected_seat.jsonl"
+    with open(path) as f:
+        rec = parse_log(f)
+    assert rec.summary.hands == 4
+    assert rec.summary.broken == 0, rec.summary.reasons
+    assert all(2 not in [p["seat"] for p in r["players"]] for r in rec.records)  # seat 2 sat out

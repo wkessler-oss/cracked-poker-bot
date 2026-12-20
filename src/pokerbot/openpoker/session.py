@@ -306,6 +306,8 @@ class Session:
                     self.board = [card_from_str(c) for c in msg["board"]]
                 except ValueError:
                     pass
+        if live and not self._replaying and self._reseat(msg):
+            return None
         if live:
             self._check_snapshot(msg)
         # A snapshot carries a turn only inside a resync (the per-action
@@ -436,6 +438,28 @@ class Session:
             return True
         finally:
             self._replaying = False
+
+    def _reseat(self, msg: dict) -> bool:
+        """The first snapshot of a hand says exactly who was dealt in (``in_hand``).
+        A seat with chips can sit the hand out: live (2026-12-20) a ``disconnected``
+        player kept his chips and his seat but was not dealt, and counting him put
+        the blinds and the order of play one seat off for every hand until he left.
+        Before anyone acts, rebuild the hand from the dealt seats; True if done."""
+        if msg.get("street") != "preflop" or any(m.get("type") == "player_action" for m in self.history):
+            return False
+        dealt = {x["seat"]: x for x in msg.get("seats", []) if x.get("in_hand")}
+        if len(dealt) < 2 or set(dealt) == set(self.dense):
+            return False
+        self.hand_roster = {s: {"name": x.get("name"), "stack": x.get("stack", 0) + x.get("bet", 0)}
+                            for s, x in dealt.items()}
+        self.notes.append({"type": "reseated", "hand_id": self.hand_id, "was": list(self.dense),
+                           "dealt": sorted(dealt)})
+        if self.agent_ready:
+            self.agent_off = True  # the agent already saw the old seating
+        if not self._replay():
+            self.broken = False
+            self._break(f"reseated to {sorted(dealt)}, still inconsistent", rules=False)
+        return True
 
     def _check_snapshot(self, msg: dict) -> None:
         """Compare the replica with a table_state snapshot of the same hand."""

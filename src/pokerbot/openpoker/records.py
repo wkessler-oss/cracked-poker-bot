@@ -90,6 +90,17 @@ class HandRecorder(Session):
                     "actions": [], "shown": {}, "net": {}, "replica_ok": True}
         self._raises, self._street = 0, 0
 
+    def _reseat(self, msg) -> bool:
+        done = super()._reseat(msg)
+        if done and self.cur is not None and not self.cur["actions"]:
+            dense = self.dense if self.state is not None else []
+            pos = POSITIONS.get(len(dense), [])
+            self.cur["hero_seat"] = self.my_seat if self.my_seat in dense else None
+            self.cur["players"] = [{"seat": s, "name": self.hand_roster.get(s, {}).get("name"),
+                                    "stack": self.hand_roster.get(s, {}).get("stack"),
+                                    "position": pos[d] if d < len(pos) else None} for d, s in enumerate(dense)]
+        return done
+
     def _on_hole_cards(self, msg):
         super()._on_hole_cards(msg)
         if self.cur is not None and self.hole:
