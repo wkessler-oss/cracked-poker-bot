@@ -359,3 +359,14 @@ def test_light_three_bet_against_a_lone_raise(preflop3, small_blueprint, light3,
     a = agent.act(masked_view(s, hero))
     assert (a.kind == Action.raise_to(1).kind) == reraises
     assert not agent.pf_lost
+
+
+def test_reseeding_makes_runs_independent_of_earlier_draws():
+    def run(hero_seed, reseed):
+        hero = RingRandomBot(hero_seed)
+        field = [RingRandomBot(10 + i) for i in range(2)]
+        return ring_match(hero, field, 30, seed=5, reseed=reseed).per_deal
+
+    # Each hand's draws come from (seed, deal, rotation, seat), not from what came before.
+    assert np.array_equal(run(1, True), run(2, True))
+    assert not np.array_equal(run(1, False), run(2, False))

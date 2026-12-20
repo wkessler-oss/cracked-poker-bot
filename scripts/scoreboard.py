@@ -101,6 +101,10 @@ def main():
                    help="a RingAgent bool flag to A/B (off vs on), or 'models': opponent models "
                         "learned during the match from an empty store")
     p.add_argument("--search-seconds", type=float, default=0.3)
+    p.add_argument("--search-iters", type=int, default=None,
+                   help="the hero searches this many iterations per solve instead of for "
+                        "--search-seconds: deterministic, so a paired A/B keeps only the hands "
+                        "the option changes (0.3 s is ~80 iterations, and often 0 near the clock)")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--stack-bb", type=int, default=100, help="starting stacks in big blinds")
     p.add_argument("--opponents", type=int, default=5, help="opponents per hand (1: heads-up)")
@@ -110,14 +114,17 @@ def main():
     arms = (False, True) if args.option else (None,)
     option, on_value = (args.option or "").partition("=")[::2]
     on_value = float(on_value) if on_value else True  # e.g. --option hu_purify=0.1
-    print(f"{args.deals} deals x {args.opponents + 1} seats per field, {args.stack_bb}bb, "
-          f"search {args.search_seconds}s" + (f", A/B on {args.option}" if args.option else ""), flush=True)
+    search = f"{args.search_iters} iterations" if args.search_iters else f"{args.search_seconds}s"
+    print(f"{args.deals} deals x {args.opponents + 1} seats per field, {args.stack_bb}bb, search {search}"
+          + (f", A/B on {args.option}" if args.option else ""), flush=True)
     for name in args.fields.split(","):
         t0 = time.time()
         res = {}
         for on in arms:
             kw = {} if not on or option == "models" else {option: on_value}
-            agent = RingAgent(pf, hu, seed=1, search_seconds=args.search_seconds, name="hero", **kw)
+            timing = ({"search_seconds": None, "search_iters": args.search_iters} if args.search_iters
+                      else {"search_seconds": args.search_seconds})
+            agent = RingAgent(pf, hu, seed=1, name="hero", **timing, **kw)
             agent.warmup()
             observer = None
             if on and option in ("models", "station_tilt", "pf_defend"):  # options that read the store

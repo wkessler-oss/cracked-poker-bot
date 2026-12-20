@@ -12,6 +12,13 @@ seat's cards in every position.  The score is the hero's mbb per hand
 Stacks are reset each hand.  With ``pick`` the field is a pool: each deal
 draws ``pick`` of its agents in random order (a separate RNG, so the cards
 match a run without it).
+
+With ``reseed`` (the default) every agent's ``rng`` (a ``random.Random``) is
+reseeded before each hand from (seed, deal, rotation, seat).  Two runs that
+differ in one agent option then play every hand the option does not touch
+identically: an extra random draw in one hand no longer shifts the draws of
+all later hands, so a paired A/B's difference keeps only the hands that
+changed.
 """
 from __future__ import annotations
 
@@ -73,7 +80,7 @@ class RingResult:
 
 def ring_match(hero: TableAgent, field_agents: list[TableAgent], deals: int, seed: int = 0,
                stack_bb: int = 100, config: TableConfig = TableConfig(),
-               pick: int | None = None, observer=None) -> RingResult:
+               pick: int | None = None, observer=None, reseed: bool = True) -> RingResult:
     n = (pick or len(field_agents)) + 1
     rng = random.Random(seed)
     pick_rng = random.Random(f"pick-{seed}")
@@ -89,6 +96,10 @@ def ring_match(hero: TableAgent, field_agents: list[TableAgent], deals: int, see
         for r in range(n):
             seats = list(table)
             seats.insert(r, hero)
+            if reseed:
+                for i, a in enumerate(seats):
+                    if isinstance(getattr(a, "rng", None), random.Random):
+                        a.rng.seed(f"{seed}:{d}:{r}:{i}")
             total += play_ring_hand(seats, stacks, 0, hole, board, config, observer)[r]
         per_deal[d] = total / n
     scale = 1000.0 / config.big_blind
