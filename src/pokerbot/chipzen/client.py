@@ -255,6 +255,8 @@ class Client:
                 if st.get("status") in ("queued", "matched"):
                     return
                 self.queued = False
+            if self.active:  # a match arrived while we waited on the status
+                return
             res = await self._api("POST", "/matchmaking/join", {})
             self.queued = res.get("status") in ("queued", "matched")
             self.log(f"rated queue: {res.get('status')} position {res.get('position')}")
