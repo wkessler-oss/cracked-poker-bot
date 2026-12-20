@@ -169,7 +169,7 @@ class Client:
     async def _lobby(self, ws) -> None:
         await self._send(ws, {"type": "authenticate", "token": self.token},
                          {"type": "authenticate", "token": "<token>"})
-        ticker = asyncio.create_task(self._ticker(ws))
+        ticker = None  # starts once the server's hello says we are registered as online
         try:
             async for raw in ws:
                 msg = _loads(raw)
@@ -180,6 +180,8 @@ class Client:
                     await ws.send(json.dumps({"type": "pong"}))
                 elif t == "hello":
                     self.log("lobby: connected")
+                    if ticker is None:
+                        ticker = asyncio.create_task(self._ticker(ws))
                     await self._send(ws, {"type": "hello", "client_name": "pokerbot", "client_version": "0.1",
                                           "capabilities": []})
                 elif t == "matched":
@@ -196,7 +198,8 @@ class Client:
                 if self.stopping:
                     return
         finally:
-            ticker.cancel()
+            if ticker is not None:
+                ticker.cancel()
 
     async def _ticker(self, ws) -> None:
         """Between matches: stop when done, otherwise start the next game if asked to."""
