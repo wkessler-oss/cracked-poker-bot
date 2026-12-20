@@ -148,7 +148,7 @@ class RingAgent(TableAgent):
                  pf_no_limp: bool = False, station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
                  station_hands: int = STATION_HANDS, pf_defend: float = 0.0, pf_light3: float = 0.0,
                  pf_flat3: float = 0.0, aggro_damp: float = 0.0, eq_escalate: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
-                 eq_thin: float = 0.0, eq_commit: float = 0.0, pf_hyper3: float = 0.0,
+                 eq_thin: float = 0.0, eq_commit: float = 0.0, eq_commit_from: int = 2, pf_hyper3: float = 0.0,
                  pf_hyper_call: float = 0.0, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
@@ -194,10 +194,12 @@ class RingAgent(TableAgent):
         self.eq_escalate = eq_escalate
         # Equity rule facing a re-raise that costs at least COMMIT_BB to call (and not from
         # a hyper): our equity is taken against only the raiser's strongest hands on this
-        # board, the top eq_commit of their range after the street's second raise,
-        # eq_commit**2 after the third, and so on (0: off).  The equity rule otherwise
+        # board, the top eq_commit of their range at the street's eq_commit_from-th
+        # bet or raise (the opening bet counts), eq_commit**2 at the next, and so on
+        # (0: off).  The equity rule otherwise
         # weighs a flop 5-bet all-in against the raiser's whole preflop range.
         self.eq_commit = eq_commit
+        self.eq_commit_from = int(eq_commit_from)  # 2: facing a raise of a bet; 4: a 4-bet
         self.commit_checks = 0
         # Against a player the store has down as hyper-aggressive (HYPER_PFR / HYPER_HANDS),
         # each update of their range is tempered (likelihood ** (1 - aggro_damp)), so
@@ -808,7 +810,7 @@ class RingAgent(TableAgent):
         """eq_commit: our equity with the last raiser's range cut to its strongest hands."""
         real = self.real
         raises = self._street_raises(real.street)
-        if raises < 2 or to_call < COMMIT_BB * real.config.big_blind:
+        if raises < max(2, self.eq_commit_from) or to_call < COMMIT_BB * real.config.big_blind:
             return eq
         agg = next((s for s, x in reversed(real.history[real.street]) if x.kind == ActionType.RAISE), None)
         if agg is None or agg == self.seat or agg not in opps or self.is_hyper(agg):
@@ -818,7 +820,8 @@ class RingAgent(TableAgent):
             return eq
         w = self.beliefs[agg]
         q = range_percentile(board_strength(board), w)
-        top = np.where(q >= 1.0 - self.eq_commit ** (raises - 1), w, 0.0)
+        start = max(2, self.eq_commit_from)
+        top = np.where(q >= 1.0 - self.eq_commit ** (raises - start + 1), w, 0.0)
         if top.sum() <= 0:
             return eq
         self.commit_checks += 1

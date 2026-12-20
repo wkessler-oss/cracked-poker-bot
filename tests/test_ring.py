@@ -500,3 +500,24 @@ def test_commit_guard_leaves_preflop_alone():
     agent.real, agent.beliefs = s.clone(), np.ones((3, len(HOLE_CARDS)))
     agent._equity_act(masked_view(s, s.to_act))
     assert agent.commit_checks == 0
+
+
+def test_commit_guard_can_start_at_a_4bet():
+    """eq_commit_from=4 leaves the flop 3-bet alone (plain equity 4-bets it) and still
+    folds the 5-bet all-in (the opening bet counts as the street's first raise)."""
+    holes = [tuple(cards_from_str("KcKs")), tuple(cards_from_str("AcAs")), tuple(cards_from_str("Ah6d"))]
+    board = tuple(cards_from_str("6cAd3s5dQs"))
+    for facing, want, checks in ((2, "r", 0), (3, "f", 1)):
+        s = TableState.new_hand(TableConfig(), [9000] * 3, 0, holes, board)
+        while s.street == 0:
+            s.apply(Action.call())
+        for a in (Action.raise_to(70), Action.raise_to(330), Action.fold(), Action.raise_to(1180)):
+            s.apply(a)
+        if facing == 3:
+            s.apply(Action.raise_to(3730))
+            s.apply(Action.raise_to(8980))
+        agent = RingAgent({}, None, equity_samples=2000, eq_commit=0.1, eq_commit_from=4, seed=1)
+        agent.new_hand(2, 3, 0)
+        agent.real, agent.beliefs = s.clone(), np.ones((3, len(HOLE_CARDS)))
+        assert repr(agent._equity_act(masked_view(s, 2)))[0] == want
+        assert agent.commit_checks == checks
