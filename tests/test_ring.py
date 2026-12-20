@@ -442,3 +442,27 @@ def test_escalated_street_stops_reraising_strong_but_not_nut_hands(monkeypatch, 
     assert (a.kind == Action.raise_to(1).kind) == raises
     if not raises:
         assert a.kind == Action.call().kind  # 0.85 still beats the price
+
+
+@pytest.mark.parametrize("commit, flop", [(0.0, ("r", "c")), (0.25, ("c", "f"))])
+def test_commit_guard_folds_two_pair_to_a_deep_flop_5bet(commit, flop):
+    """The live hand: A6 on A63, 450bb deep, a 3-way limped pot.  Plain equity (against
+    a whole range) 4-bets the 3-bet and calls the all-in; eq_commit calls the 3-bet and
+    folds to the all-in, which only sets, straights and better two pair make."""
+    holes = [tuple(cards_from_str("KcKs")), tuple(cards_from_str("AcAs")), tuple(cards_from_str("Ah6d"))]
+    board = tuple(cards_from_str("6cAd3s5dQs"))
+    for facing, want in zip((2, 3), flop):
+        s = TableState.new_hand(TableConfig(), [9000] * 3, 0, holes, board)
+        while s.street == 0:
+            s.apply(Action.call())
+        for a in (Action.raise_to(70), Action.raise_to(330), Action.fold(), Action.raise_to(1180)):
+            s.apply(a)
+        if facing == 3:
+            s.apply(Action.raise_to(3730))
+            s.apply(Action.raise_to(8980))
+        agent = RingAgent({}, None, equity_samples=2000, eq_commit=commit, seed=1)
+        agent.new_hand(2, 3, 0)
+        agent.real, agent.beliefs = s.clone(), np.ones((3, len(HOLE_CARDS)))
+        a = agent._equity_act(masked_view(s, 2))
+        assert repr(a)[0] == want
+        assert agent.commit_checks == (1 if commit else 0)

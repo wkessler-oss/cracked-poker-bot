@@ -68,6 +68,7 @@ MANIAC_CHANCES = 15  # ... over at least this many chances (DevFun maniacs 3-bet
 HYPER_PFR = 0.4  # aggro_damp: a player who raises preflop this share of hands or more ...
 HYPER_HANDS = 30  # ... over at least this many hands (DevFun's donors: PFR 44-57%; regulars 15-22%)
 DAMP_FLOOR = 1e-3  # aggro_damp: likelihoods are floored here before tempering (no hand ruled out)
+COMMIT_BB = 40  # eq_commit: calls of at least this many big blinds facing a re-raise are checked
 _DUMMY = Deal(hole=((0, 1), (2, 3)), board=(4, 5, 6, 7, 8))
 
 
@@ -147,7 +148,7 @@ class RingAgent(TableAgent):
                  pf_no_limp: bool = False, station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
                  station_hands: int = STATION_HANDS, pf_defend: float = 0.0, pf_light3: float = 0.0,
                  pf_flat3: float = 0.0, aggro_damp: float = 0.0, eq_escalate: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
-                 eq_thin: float = 0.0, name: str = "ring-agent"):
+                 eq_thin: float = 0.0, eq_commit: float = 0.0, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
         self.rng = random.Random(seed)
@@ -185,6 +186,13 @@ class RingAgent(TableAgent):
         # only with at least this much equity, else call or fold on the price (0: off).
         # Without it two pair re-raised a set's 3-bet and 5-bet all-in 450bb deep.
         self.eq_escalate = eq_escalate
+        # Equity rule facing a re-raise that costs at least COMMIT_BB to call (and not from
+        # a hyper): our equity is taken against only the raiser's strongest hands on this
+        # board, the top eq_commit of their range after the street's second raise,
+        # eq_commit**2 after the third, and so on (0: off).  The equity rule otherwise
+        # weighs a flop 5-bet all-in against the raiser's whole preflop range.
+        self.eq_commit = eq_commit
+        self.commit_checks = 0
         # Against a player the store has down as hyper-aggressive (HYPER_PFR / HYPER_HANDS),
         # each update of their range is tempered (likelihood ** (1 - aggro_damp)), so
         # their bets and raises narrow it less, and the heads-up search re-solves after
@@ -783,6 +791,25 @@ class RingAgent(TableAgent):
         self.sub, self.sub_node = sub, 0
 
     # ------------------------------------------------------------ equity rule
+    def _commit_equity(self, view: TableState, opps: list[int], to_call: int, eq: float) -> float:
+        """eq_commit: our equity with the last raiser's range cut to its strongest hands."""
+        real = self.real
+        raises = self._street_raises(real.street)
+        if raises < 2 or to_call < COMMIT_BB * real.config.big_blind:
+            return eq
+        agg = next((s for s, x in reversed(real.history[real.street]) if x.kind == ActionType.RAISE), None)
+        if agg is None or agg == self.seat or agg not in opps or self.is_hyper(agg):
+            return eq
+        board = tuple(view.visible_board())
+        w = self.beliefs[agg]
+        q = range_percentile(board_strength(board), w)
+        top = np.where(q >= 1.0 - self.eq_commit ** (raises - 1), w, 0.0)
+        if top.sum() <= 0:
+            return eq
+        self.commit_checks += 1
+        weights = [top if o == agg else self.beliefs[o] for o in opps]
+        return equity(view.hole[self.seat], board, weights, self.equity_samples, self.rng)
+
     def _equity_act(self, view: TableState) -> Action:
         self.equity_decisions += 1
         real, me = self.real, self.seat
@@ -792,6 +819,8 @@ class RingAgent(TableAgent):
         k = len(opps)
         to_call, pot = real.to_call(), real.pot
         b = real.raise_bounds()
+        if to_call > 0 and self.eq_commit > 0:
+            eq = self._commit_equity(view, opps, to_call, eq)
         if to_call > 0:
             odds = to_call / (pot + to_call)
             need = 0.75 - 0.08 * (k - 1) - self.eq_thin
