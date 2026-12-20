@@ -35,7 +35,7 @@ from pokerbot.solver.blueprint import Blueprint  # noqa: E402
 COMPETITIONS = {"playground": "cmxq52bem0d98o0017bxbvndo", "eval": "seed_poker_eval_s1"}
 
 
-READ_OPTIONS = ("pf_defend", "station_tilt")  # RingAgent options that need opponent reads
+READ_OPTIONS = ("pf_defend", "station_tilt", "aggro_damp")  # RingAgent options that need opponent reads
 
 
 def agent_options(specs) -> dict:

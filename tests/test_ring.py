@@ -389,3 +389,33 @@ def test_flat_calls_become_three_bets(preflop3, small_blueprint, flat3, callers,
     a = agent.act(masked_view(s, hero))
     assert (a.kind == Action.raise_to(1).kind) == reraises
     assert not agent.pf_lost
+
+
+class _PfrStore:  # preflop raise counts by name: (raised hands, hands)
+    counts = {"hyper": (55, 100), "new": (9, 10), "reg": (18, 100)}
+
+    def estimate(self, name, stat, street):
+        from pokerbot.opponents.store import Estimate
+        assert (stat, street) == ("pfr", 0)
+        k, n = self.counts.get(name, (0, 0))
+        return Estimate(k, n, prior=0.2, weight=20.0)
+
+
+def test_hypers_are_read_from_the_store_and_their_updates_tempered():
+    agent = RingAgent({}, None, aggro_damp=0.5)
+    agent.seat, agent.n = 4, 5
+    agent.seat_names = ["hyper", "new", "reg", None, "hyper"]  # seat 4 is us
+    agent.reads = _PfrStore()
+    assert [agent.is_hyper(s) for s in range(5)] == [True, False, False, False, False]
+    agent.beliefs = np.ones((5, len(HOLE_CARDS)))
+    lk = np.zeros(len(HOLE_CARDS))
+    lk[:10] = 1.0
+    lk[10:20] = 0.25
+    agent._update(0, lk)  # the hyper: tempered, nothing ruled out
+    assert agent.beliefs[0, 0] == 1.0 and agent.beliefs[0, 10] == pytest.approx(0.5)
+    assert agent.beliefs[0, 100] == pytest.approx(1e-3 ** 0.5)
+    agent._update(2, lk)  # a regular: the plain update
+    assert agent.beliefs[2, 10] == 0.25 and agent.beliefs[2, 100] == 0.0
+    agent._update(4, lk)  # our own range is never tempered
+    assert agent.beliefs[4, 100] == 0.0
+    assert agent.damped_updates == 1

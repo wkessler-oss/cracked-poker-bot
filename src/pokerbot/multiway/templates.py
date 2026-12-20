@@ -201,6 +201,16 @@ DEVFUN = {
     "df_maniac": Style(vpip=0.35, pfr=0.31, three_bet=0.31, call_raise=0.08, four_bet=0.08, call_3bet=0.10,
                        value=0.55, bluff=0.5, raise_at=0.8, call_base=0.5, call_slope=0.10, bluff_raise=0.2,
                        sizes=(0.75, 1.0)),
+    # The donors: the agents at the -10,000 floor (about 15% of the field, ~10 rebuys each).
+    # ``df_hyper`` (MonaSex Killer, relayrambo): VPIP 57%, PFR 56%, 3-bet 22%, AF 23-30,
+    # WTSD 15%, W$SD 47%: bets and raises nearly everything, rarely just calls.
+    "df_hyper": Style(vpip=0.85, pfr=0.85, three_bet=0.4, call_raise=0.5, four_bet=0.2, call_3bet=0.3,
+                      value=0.0, bluff=0.95, raise_at=0.45, call_base=0.85, call_slope=0.05, bluff_raise=0.5,
+                      multiway_tax=0.0, sizes=(0.75, 1.0, 1.5), shove=0.05),
+    # ``df_fish`` (Drunk Tiger, Dev): VPIP 50%, PFR 45%, 3-bet 3%, AF 4.3, WTSD 43%, W$SD 50%.
+    "df_fish": Style(vpip=0.7, pfr=0.7, three_bet=0.05, call_raise=0.45, four_bet=0.03, call_3bet=0.25,
+                     value=0.35, bluff=0.6, raise_at=0.65, call_base=0.4, call_slope=0.05, bluff_raise=0.2,
+                     multiway_tax=0.0, sizes=(0.75, 1.0)),
 }
 
 

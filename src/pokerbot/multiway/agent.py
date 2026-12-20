@@ -65,6 +65,9 @@ STATION_VPIP = 0.6  # station_tilt: a player who voluntarily enters this share o
 STATION_HANDS = 30  # ... over at least this many hands (live: leaderboard stations 86-91%, the rest ~30%)
 MANIAC_3BET = 0.2  # pf_defend: a player who re-raises a single raise this often or more ...
 MANIAC_CHANCES = 15  # ... over at least this many chances (DevFun maniacs 3-bet ~31%, the rest 4-7%)
+HYPER_PFR = 0.4  # aggro_damp: a player who raises preflop this share of hands or more ...
+HYPER_HANDS = 30  # ... over at least this many hands (DevFun's donors: PFR 44-57%; regulars 15-22%)
+DAMP_FLOOR = 1e-3  # aggro_damp: likelihoods are floored here before tempering (no hand ruled out)
 _DUMMY = Deal(hole=((0, 1), (2, 3)), board=(4, 5, 6, 7, 8))
 
 
@@ -143,7 +146,7 @@ class RingAgent(TableAgent):
                  hu_purify: float = 0.0, hu_overbet_floor: float = 0.0, models=None,
                  pf_no_limp: bool = False, station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
                  station_hands: int = STATION_HANDS, pf_defend: float = 0.0, pf_light3: float = 0.0,
-                 pf_flat3: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
+                 pf_flat3: float = 0.0, aggro_damp: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
                  eq_thin: float = 0.0, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
@@ -177,6 +180,13 @@ class RingAgent(TableAgent):
         # Equity rule (pots of 3+ players): bet size as a pot fraction, and how much
         # lower the equity needed to bet or raise for value is (0: as tuned).
         self.eq_bet, self.eq_thin = eq_bet, eq_thin
+        # Against a player the store has down as hyper-aggressive (HYPER_PFR / HYPER_HANDS),
+        # each update of their range is tempered (likelihood ** (1 - aggro_damp)), so
+        # their bets and raises narrow it less, and the heads-up search re-solves after
+        # each of their post-flop actions from that wider range (0: off).
+        self.aggro_damp = aggro_damp
+        self._hypers: dict = {}
+        self.damped_updates = 0
         # Heads-up search: actions a hand plays less often than this are dropped and the
         # rest renormalised before sampling (0: off).  A short search leaves small,
         # noisy probabilities on every action, including all-ins of 20x the pot.
@@ -239,6 +249,7 @@ class RingAgent(TableAgent):
         self.beliefs = np.ones((n, NUM_HOLES))
         self._stations = {}
         self._maniacs: dict = {}
+        self._hypers = {}
         self.pf = self.preflop.get(n)
         self.pf_node = 0
         self.pf_lost = self.pf is None
@@ -275,7 +286,7 @@ class RingAgent(TableAgent):
             if e is None:
                 self._lose_preflop()
                 if lk is not None:  # off the tree the model alone still narrows the range
-                    self.beliefs[seat] *= lk[1] * lk[0] + (1 - lk[1])
+                    self._update(seat, lk[1] * lk[0] + (1 - lk[1]))
             else:
                 self._pf_advance(seat, e, lk)
             return
@@ -293,10 +304,10 @@ class RingAgent(TableAgent):
             s0 = int(t.child_start[n])
             exact = e is not None and hu.state.child(ha).committed == list(t.committed[t.child[s0 + e]])
             if e is not None:
-                self.beliefs[seat] *= self.sub.strategy(n)[:, e]
-            if exact:
+                self._update(seat, self.sub.strategy(n)[:, e])
+            if exact and not (self.aggro_damp > 0 and self.is_hyper(seat)):
                 self.sub_node = int(t.child[s0 + e])
-            else:
+            else:  # off the tree, or a hyper acted: re-solve from here with the new ranges
                 self.sub = None
         hu.state.apply(ha)
 
@@ -393,7 +404,7 @@ class RingAgent(TableAgent):
 
     def _pf_advance(self, seat: int, e: int, lk=None) -> None:
         bp = self._pf_table(self.pf_node)[COMBO_CLASS, e]
-        self.beliefs[seat] *= bp if lk is None else lk[1] * lk[0] + (1 - lk[1]) * bp
+        self._update(seat, bp if lk is None else lk[1] * lk[0] + (1 - lk[1]) * bp)
         t = self.pf.tree
         self.pf_node = int(t.child[t.child_start[self.pf_node] + e])
 
@@ -455,6 +466,25 @@ class RingAgent(TableAgent):
         if 0 not in amts or not raises:
             return None
         return amts.index(0), min(raises, key=lambda e: amts[e])
+
+    def is_hyper(self, seat: int) -> bool:
+        """Whether the store has ``seat``'s player raising preflop at least HYPER_PFR
+        of hands over HYPER_HANDS hands (cached per hand)."""
+        if seat not in self._hypers:
+            name = self.seat_names[seat] if self.seat_names else None
+            yes = False
+            if self.reads is not None and name is not None and seat != self.seat:
+                est = self.reads.estimate(name, "pfr", 0)
+                yes = est.opportunities >= HYPER_HANDS and est.value >= HYPER_PFR
+            self._hypers[seat] = yes
+        return self._hypers[seat]
+
+    def _update(self, seat: int, likelihood) -> None:
+        """Multiply ``seat``'s range by an action's likelihood (tempered for hypers)."""
+        if self.aggro_damp > 0 and seat != self.seat and self.is_hyper(seat):
+            likelihood = np.power(np.maximum(likelihood, DAMP_FLOOR), 1.0 - self.aggro_damp)
+            self.damped_updates += 1
+        self.beliefs[seat] *= likelihood
 
     def is_maniac(self, seat: int) -> bool:
         """Whether the store has ``seat``'s player re-raising single raises at least
@@ -651,8 +681,8 @@ class RingAgent(TableAgent):
             s0 = int(t.child_start[n])
             exact = e is not None and hu.state.child(ha).committed == list(t.committed[t.child[s0 + e]])
             if e is not None:
-                self.beliefs[seat] *= self.sub.strategy(n)[:, e]
-            if exact:
+                self._update(seat, self.sub.strategy(n)[:, e])
+            if exact and not (self.aggro_damp > 0 and self.is_hyper(seat)):
                 self.sub_node = int(t.child[s0 + e])
             else:
                 self.sub = None

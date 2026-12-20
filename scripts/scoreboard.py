@@ -62,6 +62,11 @@ def make_field(name: str, seed: int, pf=None, hu=None, search: float = 0.3, n: i
         return _named(template_field(["live_station"] + ["live_reg"] * 5, seed=s())), n
     if name in DEVFUN:
         return _named(template_field([name] * n, seed=s())), None
+    if name == "devfun2":  # ... with the donors (the -10,000 floor, ~15%): hyper-aggressive and loose fish
+        pool = ["df_tag"] * 11 + ["df_lag"] * 2 + ["df_maniac"] * 4 + ["df_hyper"] * 2 + ["df_fish"]
+        return _named(template_field(pool, seed=s())), n
+    if name == "donors":  # only the donors and the regulars they feed
+        return _named(template_field(["df_tag"] * 2 + ["df_hyper"] * 2 + ["df_fish"] * 2, seed=s())), n
     if name == "devfun":  # DevFun Playground mix: 65% tight-aggressive, 14% loose, 21% maniacs
         return _named(template_field(["df_tag"] * 13 + ["df_lag"] * 3 + ["df_maniac"] * 4, seed=s())), n
     if name == "self":
@@ -99,12 +104,16 @@ def main():
     p.add_argument("--deals", type=int, default=200)
     p.add_argument("--option", default=None,
                    help="a RingAgent bool flag to A/B (off vs on), or 'models': opponent models "
-                        "learned during the match from an empty store")
+                        "learned during the match from an empty store, or 'pf_bb=500': the hero's "
+                        "preflop blueprints trained at that depth (checkpoints/preflop/n{N}_500bb.npz)")
     p.add_argument("--search-seconds", type=float, default=0.3)
     p.add_argument("--search-iters", type=int, default=None,
                    help="the hero searches this many iterations per solve instead of for "
                         "--search-seconds: deterministic, so a paired A/B keeps only the hands "
                         "the option changes (0.3 s is ~80 iterations, and often 0 near the clock)")
+    p.add_argument("--base", action="append", default=[],
+                   help="a RingAgent option name[=value] given to both arms (repeatable), e.g. the "
+                        "live settings: --base pf_deep_cap")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--stack-bb", type=int, default=100, help="starting stacks in big blinds")
     p.add_argument("--opponents", type=int, default=5, help="opponents per hand (1: heads-up)")
@@ -116,18 +125,27 @@ def main():
     on_value = float(on_value) if on_value else True  # e.g. --option hu_purify=0.1
     search = f"{args.search_iters} iterations" if args.search_iters else f"{args.search_seconds}s"
     print(f"{args.deals} deals x {args.opponents + 1} seats per field, {args.stack_bb}bb, search {search}"
-          + (f", A/B on {args.option}" if args.option else ""), flush=True)
+          + (f", A/B on {args.option}" if args.option else "")
+          + (f", both arms {' '.join(args.base)}" if args.base else ""), flush=True)
     for name in args.fields.split(","):
         t0 = time.time()
         res = {}
         for on in arms:
-            kw = {} if not on or option == "models" else {option: on_value}
+            kw = {} if not on or option in ("models", "pf_bb") else {option: on_value}
+            hero_pf = pf
+            if on and option == "pf_bb":  # the "on" arm uses preflop blueprints of another depth
+                hero_pf = {n: PreflopBlueprint.load(f"checkpoints/preflop/n{n}_{int(on_value)}bb.npz")
+                           for n in range(2, 7)}
             timing = ({"search_seconds": None, "search_iters": args.search_iters} if args.search_iters
                       else {"search_seconds": args.search_seconds})
-            agent = RingAgent(pf, hu, seed=1, name="hero", **timing, **kw)
+            base = {}
+            for spec in args.base:
+                k, v = spec.partition("=")[::2]
+                base[k] = float(v) if v else True
+            agent = RingAgent(hero_pf, hu, seed=1, name="hero", **timing, **{**base, **kw})
             agent.warmup()
             observer = None
-            if on and option in ("models", "station_tilt", "pf_defend"):  # options that read the store
+            if on and option in ("models", "station_tilt", "pf_defend", "aggro_damp"):  # read the store
                 store = OpponentStore(exclude={"hero"})
                 if option == "models":
                     agent.models = PreflopModel(store)
