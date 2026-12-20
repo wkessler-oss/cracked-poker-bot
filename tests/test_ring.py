@@ -419,3 +419,26 @@ def test_hypers_are_read_from_the_store_and_their_updates_tempered():
     agent._update(4, lk)  # our own range is never tempered
     assert agent.beliefs[4, 100] == 0.0
     assert agent.damped_updates == 1
+
+
+@pytest.mark.parametrize("escalate, raises", [(0.0, True), (0.9, False)])
+def test_escalated_street_stops_reraising_strong_but_not_nut_hands(monkeypatch, escalate, raises):
+    import pokerbot.multiway.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "equity", lambda *a, **k: 0.85)  # two pair: strong, not the nuts
+    rng = random.Random(4)
+    cards = rng.sample(range(52), 11)
+    hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
+    s = TableState.new_hand(TableConfig(), [20000] * 3, 0, hole, tuple(cards[6:]))
+    for a in (Action.call(), Action.call(), Action.call()):  # limped to the flop, three players
+        s.apply(a)
+    s.apply(Action.raise_to(40))  # we bet the flop
+    s.apply(Action.raise_to(160))  # the next player raises
+    s.apply(Action.raise_to(600))  # the last player re-raises: back to us, facing a 3-bet
+    agent = RingAgent({}, None, equity_samples=10, eq_escalate=escalate)
+    agent.new_hand(s.to_act, 3, 0)
+    agent.real, agent.beliefs = s.clone(), np.ones((3, len(HOLE_CARDS)))
+    a = agent._equity_act(masked_view(s, s.to_act))
+    assert (a.kind == Action.raise_to(1).kind) == raises
+    if not raises:
+        assert a.kind == Action.call().kind  # 0.85 still beats the price

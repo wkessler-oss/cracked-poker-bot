@@ -146,7 +146,7 @@ class RingAgent(TableAgent):
                  hu_purify: float = 0.0, hu_overbet_floor: float = 0.0, models=None,
                  pf_no_limp: bool = False, station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
                  station_hands: int = STATION_HANDS, pf_defend: float = 0.0, pf_light3: float = 0.0,
-                 pf_flat3: float = 0.0, aggro_damp: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
+                 pf_flat3: float = 0.0, aggro_damp: float = 0.0, eq_escalate: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
                  eq_thin: float = 0.0, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
@@ -180,6 +180,11 @@ class RingAgent(TableAgent):
         # Equity rule (pots of 3+ players): bet size as a pot fraction, and how much
         # lower the equity needed to bet or raise for value is (0: as tuned).
         self.eq_bet, self.eq_thin = eq_bet, eq_thin
+        # Equity rule once a street has escalated (a bet and a raise or more): each
+        # re-raise narrows the raiser's range (multiway/strength.py), and we re-raise
+        # only with at least this much equity, else call or fold on the price (0: off).
+        # Without it two pair re-raised a set's 3-bet and 5-bet all-in 450bb deep.
+        self.eq_escalate = eq_escalate
         # Against a player the store has down as hyper-aggressive (HYPER_PFR / HYPER_HANDS),
         # each update of their range is tempered (likelihood ** (1 - aggro_damp)), so
         # their bets and raises narrow it less, and the heads-up search re-solves after
@@ -293,6 +298,8 @@ class RingAgent(TableAgent):
         if self._players_at_start(street) >= 3:
             if self.multiway_reads or self.overbet_reads:
                 self._read_multiway(street, seat, a)
+            elif self.eq_escalate > 0 and a.kind == ActionType.RAISE and self._street_raises(street) >= 1:
+                self._read_multiway(street, seat, a, force=True)  # a re-raise: the one read we trust
             return
         hu = self.hu
         if hu is None or hu.street != street:
@@ -315,7 +322,11 @@ class RingAgent(TableAgent):
         folded = sum(1 for st in range(street) for _, a in self.real.history[st] if a.kind == ActionType.FOLD)
         return self.n - folded
 
-    def _read_multiway(self, street: int, seat: int, a: Action) -> None:
+    def _street_raises(self, street: int) -> int:
+        """Bets and raises so far on ``street`` (in the agent's replica)."""
+        return sum(1 for _, x in self.real.history[street] if x.kind == ActionType.RAISE)
+
+    def _read_multiway(self, street: int, seat: int, a: Action, force: bool = False) -> None:
         """Narrow a player's range from a post-flop action in a 3+ player pot
         (generic strength model, ``multiway/strength.py``)."""
         board = tuple(c for c in self._board[: street + 2] if c >= 0)
@@ -331,7 +342,7 @@ class RingAgent(TableAgent):
             kind = "bet"
             frac = (a.amount - real.max_bet()) / max(real.pot + to_call, 1)
             facing = real.max_bet() > 0
-        if self.overbet_reads and not self.multiway_reads and (kind != "bet" or frac < OVERBET):
+        if not force and self.overbet_reads and not self.multiway_reads and (kind != "bet" or frac < OVERBET):
             return
         strength = board_strength(board)
         w = self.beliefs[seat]
@@ -783,7 +794,10 @@ class RingAgent(TableAgent):
         b = real.raise_bounds()
         if to_call > 0:
             odds = to_call / (pot + to_call)
-            if b is not None and eq > 0.75 - 0.08 * (k - 1) - self.eq_thin:
+            need = 0.75 - 0.08 * (k - 1) - self.eq_thin
+            if self.eq_escalate > 0 and self._street_raises(real.street) >= 2:
+                need = self.eq_escalate  # facing a re-raise: raise again only near the nuts
+            if b is not None and eq > need:
                 return Action.raise_to(int(min(max(real.max_bet() + pot + to_call, b[0]), b[1])))
             return Action.call() if eq > odds + 0.05 else Action.fold()
         if b is not None and eq > 0.6 - 0.07 * (k - 1) - self.eq_thin:
