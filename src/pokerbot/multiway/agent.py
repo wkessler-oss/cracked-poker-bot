@@ -139,7 +139,7 @@ class RingAgent(TableAgent):
                  multiway_reads: bool = False, overbet_reads: bool = False, pf_safe: bool = False,
                  pf_purify: bool = False, pf_rank: bool = False, pf_deep_cap: bool = False,
                  hu_purify: float = 0.0, hu_overbet_floor: float = 0.0, models=None,
-                 station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
+                 pf_no_limp: bool = False, station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
                  station_hands: int = STATION_HANDS, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
@@ -152,6 +152,9 @@ class RingAgent(TableAgent):
         self.pf_purify = pf_purify or pf_safe  # see PF_* above
         self.pf_rank = pf_rank or pf_safe
         self.pf_deep_cap = pf_deep_cap or pf_safe
+        # First into the pot preflop, never limp: the blueprint's limp share moves to its
+        # smallest open raise (DevFun's winners raise first in ~20% and rarely limp).
+        self.pf_no_limp = pf_no_limp
         # Heads-up search: actions a hand plays less often than this are dropped and the
         # rest renormalised before sampling (0: off).  A short search leaves small,
         # noisy probabilities on every action, including all-ins of 20x the pot.
@@ -416,6 +419,19 @@ class RingAgent(TableAgent):
             probs[by_aggression[max(i, 0)]] = 1.0
         return probs / probs.sum()
 
+    def _no_limp_edges(self, node: int) -> tuple[int, int] | None:
+        """(limp edge, smallest open-raise edge) when we are first in with chips to call."""
+        real = self.real
+        if real.to_call() <= 0 or any(a.kind != ActionType.FOLD for _, a in real.history[PREFLOP]):
+            return None
+        t = self.pf.tree
+        s0, k = int(t.child_start[node]), int(t.num_children[node])
+        amts = [int(t.edge_amount[s0 + e]) for e in range(k)]
+        raises = [e for e in range(k) if amts[e] > 0]
+        if 0 not in amts or not raises:
+            return None
+        return amts.index(0), min(raises, key=lambda e: amts[e])
+
     def _pf_act(self, hole) -> Action | None:
         if self.pf_lost:
             return None
@@ -424,9 +440,19 @@ class RingAgent(TableAgent):
             self._lose_preflop()
             return None
         probs = self._pf_probs(node, hole)
+        limp_to = self._no_limp_edges(node) if self.pf_no_limp else None
+        if limp_to is not None:
+            call, opener = limp_to
+            probs = probs.copy()
+            probs[opener] += probs[call]
+            probs[call] = 0.0
         e = self.rng.choices(range(len(probs)), weights=probs)[0]
         amt = int(t.edge_amount[t.child_start[node] + e])
-        self._pf_advance(self.seat, e)
+        if limp_to is not None and e == limp_to[1]:  # our range now holds the old limps too
+            table = self._pf_table(node)
+            self._pf_advance(self.seat, e, (table[COMBO_CLASS, e] + table[COMBO_CLASS, limp_to[0]], 1.0))
+        else:
+            self._pf_advance(self.seat, e)
         if amt < 0:
             return Action.fold() if real.can_fold() else Action.call()
         if amt == 0:

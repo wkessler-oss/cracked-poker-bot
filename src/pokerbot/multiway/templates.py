@@ -82,7 +82,7 @@ TEMPLATES = {
 
 class TemplateBot(TableAgent):
     def __init__(self, style: Style | str, seed: int = 0, name: str | None = None):
-        self.style = ({**TEMPLATES, **LIVE}[style]) if isinstance(style, str) else style
+        self.style = ({**TEMPLATES, **LIVE, **DEVFUN}[style]) if isinstance(style, str) else style
         self.name = name or (style if isinstance(style, str) else "template")
         self.rng = random.Random(seed)
 
@@ -184,6 +184,23 @@ LIVE = {
     "live_reg": Style(vpip=0.33, pfr=0.25, three_bet=0.04, call_raise=0.30, four_bet=0.02, call_3bet=0.1,
                       value=0.62, bluff=0.12, raise_at=0.84, call_base=0.46, call_slope=0.10, bluff_raise=0.06,
                       sizes=(0.5, 0.75)),
+}
+
+
+# Fitted to DevFun Arena's Playground (194 agents' public stats, 2026-12-20; blinds 1/2,
+# stacks 500bb+).  Medians per cluster: ``df_tag`` (65% of agents) VPIP 21%, PFR 15%,
+# 3-bet 4%, AF 2.3, WTSD 17%, W$SD 57%; ``df_lag`` (14%) VPIP 39%, PFR 27%, 3-bet 6%,
+# AF 1.8; ``df_maniac`` (21%, 3-bet 20%+) VPIP 31%, PFR 29%, 3-bet 31%, AF 4.2.
+DEVFUN = {
+    "df_tag": Style(vpip=0.3, pfr=0.24, three_bet=0.04, call_raise=0.18, four_bet=0.025, call_3bet=0.07,
+                    value=0.62, bluff=0.3, raise_at=0.85, call_base=0.50, call_slope=0.10, bluff_raise=0.08,
+                    sizes=(0.5, 0.75)),
+    "df_lag": Style(vpip=0.6, pfr=0.48, three_bet=0.07, call_raise=0.4, four_bet=0.03, call_3bet=0.12,
+                    value=0.58, bluff=0.3, raise_at=0.85, call_base=0.45, call_slope=0.08, bluff_raise=0.07,
+                    sizes=(0.5, 0.75)),
+    "df_maniac": Style(vpip=0.35, pfr=0.31, three_bet=0.31, call_raise=0.08, four_bet=0.08, call_3bet=0.10,
+                       value=0.55, bluff=0.5, raise_at=0.8, call_base=0.5, call_slope=0.10, bluff_raise=0.2,
+                       sizes=(0.75, 1.0)),
 }
 
 

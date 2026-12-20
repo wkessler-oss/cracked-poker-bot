@@ -40,7 +40,7 @@ from pokerbot.multiway.agent import RingAgent  # noqa: E402
 from pokerbot.multiway.arena import ring_match  # noqa: E402
 from pokerbot.multiway.bots import EquityBot, RingCallBot, RingRaiseBot, RingRandomBot, ShoveBot  # noqa: E402
 from pokerbot.multiway.preflop import PreflopBlueprint  # noqa: E402
-from pokerbot.multiway.templates import LIVE, TEMPLATES, template_field  # noqa: E402
+from pokerbot.multiway.templates import DEVFUN, LIVE, TEMPLATES, template_field  # noqa: E402
 from pokerbot.opponents.model import PreflopModel, StoreFeeder  # noqa: E402
 from pokerbot.opponents.store import OpponentStore  # noqa: E402
 from pokerbot.solver.blueprint import Blueprint  # noqa: E402
@@ -60,6 +60,10 @@ def make_field(name: str, seed: int, pf=None, hu=None, search: float = 0.3, n: i
         return _named(template_field([name] * n, seed=s())), None
     if name == "live":  # the live mix: about one opponent in six a leaderboard station
         return _named(template_field(["live_station"] + ["live_reg"] * 5, seed=s())), n
+    if name in DEVFUN:
+        return _named(template_field([name] * n, seed=s())), None
+    if name == "devfun":  # DevFun Playground mix: 65% tight-aggressive, 14% loose, 21% maniacs
+        return _named(template_field(["df_tag"] * 13 + ["df_lag"] * 3 + ["df_maniac"] * 4, seed=s())), n
     if name == "self":
         return [RingAgent(pf, hu, seed=s(), search_seconds=search) for _ in range(n)], None
     if name == "equity":

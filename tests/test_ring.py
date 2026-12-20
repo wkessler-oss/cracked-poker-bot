@@ -241,3 +241,30 @@ def test_stations_are_read_from_the_store():
     agent._stations = {}
     agent.reads = Store()
     assert [agent.is_station(s) for s in range(5)] == [False, True, False, False, False]
+
+
+class _Limper(RingAgent):
+    """Limps whenever the blueprint offers a call (to exercise pf_no_limp)."""
+
+    def _pf_probs(self, node, hole):
+        t = self.pf.tree
+        s0, k = int(t.child_start[node]), int(t.num_children[node])
+        amts = t.edge_amount[s0:s0 + k]
+        p = np.zeros(k)
+        p[int(np.flatnonzero(amts == 0)[0]) if (amts == 0).any() else 0] = 1.0
+        return p
+
+
+@pytest.mark.parametrize("no_limp", [False, True])
+def test_no_limp_opens_with_a_raise_instead(preflop3, small_blueprint, no_limp):
+    agent = _Limper({3: preflop3}, small_blueprint, seed=1, search_seconds=None, search_iters=5,
+                    equity_samples=20, pf_no_limp=no_limp)
+    rng = random.Random(4)
+    cards = rng.sample(range(52), 11)
+    hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
+    s = TableState.new_hand(TableConfig(), [2000] * 3, 0, hole, tuple(cards[6:]))
+    agent.new_hand(s.to_act, 3, 0)  # first to act preflop: nobody has entered the pot
+    a = agent.act(masked_view(s, s.to_act))
+    assert (a.kind == Action.raise_to(1).kind) == no_limp
+    if no_limp:
+        assert agent.pf_node != 0 and not agent.pf_lost
