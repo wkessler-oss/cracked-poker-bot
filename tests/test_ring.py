@@ -326,3 +326,36 @@ def test_equity_rule_sizes_and_thresholds():
     agent = RingAgent({}, None, eq_bet=1.0, eq_thin=0.05)
     assert agent.eq_bet == 1.0 and agent.eq_thin == 0.05
     assert RingAgent({}, None).eq_bet == pytest.approx(2 / 3)
+
+
+def test_open_wider_first_in(preflop3, small_blueprint):
+    for pf_open, raises in ((0.0, False), (1.0, True)):
+        agent = _Folder({3: preflop3}, small_blueprint, seed=1, search_seconds=None, search_iters=5,
+                        equity_samples=20, pf_open=pf_open)
+        rng = random.Random(4)
+        cards = rng.sample(range(52), 11)
+        hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
+        s = TableState.new_hand(TableConfig(), [2000] * 3, 0, hole, tuple(cards[6:]))
+        agent.new_hand(s.to_act, 3, 0)
+        a = agent.act(masked_view(s, s.to_act))
+        assert (a.kind == Action.raise_to(1).kind) == raises
+        assert not agent.pf_lost and (agent.pf_shifts > 0) == raises
+
+
+@pytest.mark.parametrize("light3, callers, reraises", [(0.0, False, False), (1.0, False, True),
+                                                        (1.0, True, False)])
+def test_light_three_bet_against_a_lone_raise(preflop3, small_blueprint, light3, callers, reraises):
+    agent = _Folder({3: preflop3}, small_blueprint, seed=1, search_seconds=None, search_iters=5,
+                    equity_samples=20, pf_light3=light3)
+    rng = random.Random(4)
+    cards = rng.sample(range(52), 11)
+    hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
+    s = TableState.new_hand(TableConfig(), [2000] * 3, 0, hole, tuple(cards[6:]))
+    s.apply(Action.raise_to(50))  # button opens
+    if callers:
+        s.apply(Action.call())  # small blind calls
+    hero = s.to_act
+    agent.new_hand(hero, 3, 0)
+    a = agent.act(masked_view(s, hero))
+    assert (a.kind == Action.raise_to(1).kind) == reraises
+    assert not agent.pf_lost
