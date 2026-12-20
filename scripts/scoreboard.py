@@ -48,6 +48,9 @@ from pokerbot.solver.blueprint import Blueprint  # noqa: E402
 BASELINES = ("equity", "shove", "mixed")
 
 
+READ_OPTIONS = ("station_tilt", "pf_defend", "aggro_damp")  # RingAgent options that use agent.reads
+
+
 def make_field(name: str, seed: int, pf=None, hu=None, search: float = 0.3, n: int = 5):
     """(agents, pick) for a field name with ``n`` opponents; bots are seeded from ``seed``."""
     rng = random.Random(f"field-{name}-{seed}")
@@ -145,11 +148,13 @@ def main():
             agent = RingAgent(hero_pf, hu, seed=1, name="hero", **timing, **{**base, **kw})
             agent.warmup()
             observer = None
-            if on and option in ("models", "station_tilt", "pf_defend", "aggro_damp"):  # read the store
+            models = on and option == "models"
+            reads = any(k in READ_OPTIONS for k in {**base, **kw})  # in either arm (--base) or this one
+            if models or reads:  # options that read an opponent store, learned during the match
                 store = OpponentStore(exclude={"hero"})
-                if option == "models":
+                if models:
                     agent.models = PreflopModel(store)
-                else:
+                if reads:
                     agent.reads = store
                 observer = StoreFeeder(store)
             agents, pick = make_field(name, args.seed, pf, hu, args.search_seconds, args.opponents)

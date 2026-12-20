@@ -336,7 +336,11 @@ class RingAgent(TableAgent):
         strength = board_strength(board)
         w = self.beliefs[seat]
         q = range_percentile(strength, w)
-        new = w * action_likelihood(q, kind, frac, facing)
+        lk = action_likelihood(q, kind, frac, facing)
+        if self.aggro_damp > 0 and self.is_hyper(seat):  # a hyper's raises say little
+            lk = np.power(np.maximum(lk, DAMP_FLOOR), 1.0 - self.aggro_damp)
+            self.damped_updates += 1
+        new = w * lk
         if new[strength >= 0].sum() > 0:
             self.beliefs[seat] = new
 
