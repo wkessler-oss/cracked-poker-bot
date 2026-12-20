@@ -485,3 +485,18 @@ def test_flat_calls_become_three_bets_only_against_hypers(preflop3, small_bluepr
     a = agent.act(masked_view(s, hero))
     assert (a.kind == Action.raise_to(1).kind) == reraises
     assert not agent.pf_lost
+
+
+def test_commit_guard_leaves_preflop_alone():
+    """The equity rule also plays preflop once the blueprint is lost: no board to cut ranges on."""
+    rng = random.Random(4)
+    cards = rng.sample(range(52), 11)
+    hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
+    s = TableState.new_hand(TableConfig(), [9000] * 3, 0, hole, tuple(cards[6:]))
+    for a in (Action.raise_to(60), Action.raise_to(240), Action.raise_to(1200)):
+        s.apply(a)
+    agent = RingAgent({}, None, equity_samples=50, eq_commit=0.25, seed=1)
+    agent.new_hand(s.to_act, 3, 0)
+    agent.real, agent.beliefs = s.clone(), np.ones((3, len(HOLE_CARDS)))
+    agent._equity_act(masked_view(s, s.to_act))
+    assert agent.commit_checks == 0

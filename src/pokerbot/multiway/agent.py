@@ -814,6 +814,8 @@ class RingAgent(TableAgent):
         if agg is None or agg == self.seat or agg not in opps or self.is_hyper(agg):
             return eq
         board = tuple(view.visible_board())
+        if len(board) < 3:  # preflop (the equity rule plays it when the blueprint is lost)
+            return eq
         w = self.beliefs[agg]
         q = range_percentile(board_strength(board), w)
         top = np.where(q >= 1.0 - self.eq_commit ** (raises - 1), w, 0.0)
