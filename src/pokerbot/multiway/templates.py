@@ -82,7 +82,7 @@ TEMPLATES = {
 
 class TemplateBot(TableAgent):
     def __init__(self, style: Style | str, seed: int = 0, name: str | None = None):
-        self.style = TEMPLATES[style] if isinstance(style, str) else style
+        self.style = ({**TEMPLATES, **LIVE}[style]) if isinstance(style, str) else style
         self.name = name or (style if isinstance(style, str) else "template")
         self.rng = random.Random(seed)
 
@@ -170,6 +170,21 @@ class TemplateBot(TableAgent):
 
 LLMISH = "llmish"
 TEMPLATE_NAMES = tuple(n for n in TEMPLATES if n != LLMISH)  # the six real templates
+
+# Fitted to what we saw live (1,396 hands, 2026-12-19/20), kept apart from the
+# template guesses above.  ``live_station``: the bots at the top of the season
+# leaderboard (VPIP 86-91%, PFR 16-20%, limp 53-64% of unopened pots, fold to an
+# open raise 8-15%, fold to a flop c-bet ~45%).  ``live_reg``: the rest of the
+# field (VPIP ~30%, PFR ~18%, rarely limp, fold to an open ~68%, fold to a c-bet
+# ~47% and raise it ~16%).
+LIVE = {
+    "live_station": Style(vpip=0.84, pfr=0.24, limp=True, open_bb=3.0, three_bet=0.03, call_raise=0.88,
+                          four_bet=0.02, call_3bet=0.5, value=0.6, bluff=0.05, raise_at=0.92, call_base=0.44,
+                          call_slope=0.05, bluff_raise=0.02, multiway_tax=0.0, sizes=(0.5, 0.75)),
+    "live_reg": Style(vpip=0.33, pfr=0.25, three_bet=0.04, call_raise=0.30, four_bet=0.02, call_3bet=0.1,
+                      value=0.62, bluff=0.12, raise_at=0.84, call_base=0.46, call_slope=0.10, bluff_raise=0.06,
+                      sizes=(0.5, 0.75)),
+}
 
 
 def template_field(names, seed: int = 0) -> list[TemplateBot]:
