@@ -110,13 +110,33 @@ def purify(strategy: np.ndarray, threshold: float) -> np.ndarray:
     return kept / kept.sum(axis=1, keepdims=True)
 
 
+OVERBET_RATIO = 3.0  # hu_overbet_floor: a raise this many times the pot (after calling) or more
+
+
+def overbets(edge_amounts: list[int], committed) -> np.ndarray:
+    """Which edges are raises of more than OVERBET_RATIO pots; ``committed`` is each
+    player's chips in the hand before the action, edges are raise-to totals."""
+    top, pot = max(committed), sum(committed)
+    after_call = pot + top - min(committed)
+    return np.array([a > 0 and (a - top) > OVERBET_RATIO * after_call for a in edge_amounts])
+
+
+def drop_rare(strategy: np.ndarray, columns: np.ndarray, floor: float) -> np.ndarray:
+    """Zero the given columns where a hand plays them less often than ``floor``, and
+    renormalise; other actions keep their relative weights."""
+    s = strategy.copy()
+    s[:, columns] = np.where(s[:, columns] >= floor, s[:, columns], 0.0)
+    tot = s.sum(axis=1, keepdims=True)
+    return np.where(tot > 0, s / np.where(tot > 0, tot, 1), strategy)
+
+
 class RingAgent(TableAgent):
     def __init__(self, preflop: dict[int, PreflopBlueprint], hu_blueprint, seed: int = 0, *,
                  search_seconds: float | None = 5.0, search_iters: int = 100_000, k_cont: int = 4,
                  runouts: int = 1, equity_samples: int = 300, time_margin: float | None = None,
                  multiway_reads: bool = False, overbet_reads: bool = False, pf_safe: bool = False,
                  pf_purify: bool = False, pf_rank: bool = False, pf_deep_cap: bool = False,
-                 hu_purify: float = 0.0, models=None,
+                 hu_purify: float = 0.0, hu_overbet_floor: float = 0.0, models=None,
                  name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
@@ -133,6 +153,9 @@ class RingAgent(TableAgent):
         # rest renormalised before sampling (0: off).  A short search leaves small,
         # noisy probabilities on every action, including all-ins of 20x the pot.
         self.hu_purify = hu_purify
+        # Narrower: only raises of more than OVERBET_RATIO times the pot (after calling)
+        # are dropped, and only for hands that play them less often than this (0: off).
+        self.hu_overbet_floor = hu_overbet_floor
         # Opponent models (opponents/model.py PreflopModel) mixed into the preflop belief
         # updates; players are known by name through ``seat_names`` (set before new_hand).
         self.models = models
@@ -460,6 +483,11 @@ class RingAgent(TableAgent):
         strat = sub.strategy(node)
         if self.hu_purify > 0:
             strat = purify(strat, self.hu_purify)
+        if self.hu_overbet_floor > 0:
+            s0, nc = int(t.child_start[node]), int(t.num_children[node])
+            big = overbets([int(t.edge_amount[s0 + e]) for e in range(nc)], self.hu.state.committed)
+            if big.any():
+                strat = drop_rare(strat, big, self.hu_overbet_floor)
         probs = strat[hole_index(*hole)]
         e = self.rng.choices(range(len(probs)), weights=probs)[0]
         amt = int(t.edge_amount[t.child_start[node] + e])

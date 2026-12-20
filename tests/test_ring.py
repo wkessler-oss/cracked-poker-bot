@@ -208,3 +208,17 @@ def test_purify_drops_rare_actions_per_hand():
     assert np.allclose(p[0], [0, 0.783 / 0.934, 0.151 / 0.934, 0])  # the 4.8% all-in is gone
     assert np.allclose(p[1], [1, 0, 0, 0]) and np.allclose(p[2], [1, 0, 0, 0])  # nothing kept: the top action
     assert np.allclose(p.sum(axis=1), 1)
+
+
+def test_only_rare_overbets_are_dropped():
+    import numpy as np
+
+    from pokerbot.multiway.agent import drop_rare, overbets
+
+    # hand 9 of the live match: pot 356 (us 100, them 256); edges fold, call, raise to 640, all-in 7619
+    big = overbets([-1, 0, 640, 7619], [256, 100])
+    assert list(big) == [False, False, False, True]
+    s = np.array([[0.018, 0.783, 0.151, 0.048], [0.1, 0.2, 0.3, 0.4], [0.0, 0.0, 0.0, 1.0]])
+    d = drop_rare(s, big, 0.25)
+    assert np.allclose(d[0], np.array([0.018, 0.783, 0.151, 0]) / 0.952)  # the rare shove is gone
+    assert np.allclose(d[1], s[1]) and np.allclose(d[2], s[2])  # frequent shoves stay
