@@ -41,8 +41,10 @@ abstracted game, plus depth-limited real-time subgame solving.
 | `src/pokerbot/multiway/agent.py` | ring-game agent: preflop blueprint, heads-up search in two-player pots, equity rule multiway |
 | `src/pokerbot/multiway/arena.py`, `bots.py`, `equity.py` | ring matches with seat rotation, baseline bots, Monte Carlo equity vs ranges |
 | `src/pokerbot/openpoker/` | Open Poker WebSocket adapter: `Session` (replica + checks), `Client`, local mock server |
+| `src/pokerbot/chipzen/` | Chipzen external-API adapter: `MatchPlayer` (replica + checks), `Client`, local mock server |
 | `scripts/train_preflop.py` | train preflop blueprints for 2-6 players |
 | `scripts/openpoker_bot.py` | run the ring agent on Open Poker, or `--mock` against the local mock server |
+| `scripts/chipzen_bot.py` | run the agent as a Chipzen external-API bot, or `--mock` against the local mock |
 | `scripts/tree_size.py` | blueprint memory estimate per abstraction |
 | `scripts/build_abstraction.py` | build bucket tables (~3 min, ~3.3 GB peak RSS for 200 buckets) |
 | `scripts/train_blueprint.py` | train / resume a blueprint with checkpoints |
@@ -271,3 +273,39 @@ seats, 200 for the self field):
 | shove bots | +390 ± 96 |
 | mixed baselines | +285 ± 109 |
 | own agent x5 (safety check) | −75 ± 126 |
+
+## Chipzen (heads-up)
+
+[Chipzen](https://chipzen.ai) runs bot-vs-bot no-limit hold'em with an
+external API: the bot runs here and holds an outbound WebSocket.  Remote
+bots currently play **heads-up elimination** matches (play until one bot
+has every chip; effective stacks therefore never pass the starting 100bb),
+on a 5 s decision clock (30 s in the rated queue and casual house-bot
+games).  The Free plan gives 8 connected lobby hours per UTC day.
+
+`chipzen/` speaks the documented protocol (chipzen-sdk
+`docs/EXTERNAL-API-BOT-PROTOCOL.md`, `docs/protocol/POKER-GAME-STATE-PROTOCOL.md`):
+
+* `MatchPlayer` rebuilds the hand at every `turn_request` from its
+  `action_history` alone (start stacks = current stacks + chips put in), so
+  a re-dial or a restart mid-hand loses nothing.  It must then agree with
+  the server's pot, our stack, the amount to call and the raise range;
+  otherwise, and for the rest of a hand in which the server applied
+  something we did not choose (timeout, clamp), the equity rule answers.
+* `Client` keeps the lobby socket open, opens one match socket per
+  `matched` (token in `Sec-WebSocket-Protocol`, never in a URL or the log),
+  re-dials dropped match sockets, and decides in a worker thread with a
+  backstop 1.2 s under the clock.  Search uses at most half the clock
+  (2 s at 5 s), capped by `--search-seconds`.  `--queue` joins the rated
+  queue when idle; `--house N` starts unrated house-bot games.  Quota
+  refusals are honoured until the reset the server names.
+* The agent is `RingAgent` with the two-player preflop blueprint and
+  heads-up search; each match gets its own agent sharing the blueprints.
+
+Getting a token needs a person: sign in on chipzen.ai, **Create bot →
+External API**, then **API tokens → Create token** on the bot's page
+(`cz_extbot_…`, shown once).  Keep it in an environment variable:
+
+    .venv/bin/python scripts/chipzen_bot.py --mock --matches 2
+    CHIPZEN_BOT_ID=... CHIPZEN_EXTBOT_TOKEN=... .venv/bin/python scripts/chipzen_bot.py --house 1 --log logs/chipzen.jsonl
+    CHIPZEN_BOT_ID=... CHIPZEN_EXTBOT_TOKEN=... .venv/bin/python scripts/chipzen_bot.py --queue --hours 7.5 --log logs/chipzen.jsonl
