@@ -120,7 +120,7 @@ def main():
             agent = RingAgent(pf, hu, seed=1, search_seconds=args.search_seconds, name="hero", **kw)
             agent.warmup()
             observer = None
-            if on and option in ("models", "station_tilt"):  # options that read the opponent store
+            if on and option in ("models", "station_tilt", "pf_defend"):  # options that read the store
                 store = OpponentStore(exclude={"hero"})
                 if option == "models":
                     agent.models = PreflopModel(store)

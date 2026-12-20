@@ -196,3 +196,47 @@ def test_a_paid_benchmark_is_never_entered():
     finally:
         server.shutdown()
     assert "402" in reason and arena.match is None
+
+
+def test_arena_reads_answer_from_the_cache_only():
+    from pokerbot.devfun.reads import ArenaReads
+
+    stats = {"m1": {"sampleSize": 400, "threeBetPct": 0.31, "vpip": 0.35},
+             "t1": {"sampleSize": 400, "threeBetPct": 0.04, "vpip": 0.21}}
+    calls = []
+
+    def fetch(aid):
+        calls.append(aid)
+        if aid == "boom":
+            raise OSError("network down")
+        return stats.get(aid)
+
+    now = [1000.0]
+    reads = ArenaReads(fetch, clock=lambda: now[0], background=False)
+    assert reads.estimate("maniac", "three_bet", 0).opportunities == 0  # nothing fetched yet
+    seats = [{"agentId": "m1", "agentName": "maniac"}, {"agentId": "t1", "agentName": "tag"},
+             {"agentId": "boom", "agentName": "flaky"}, {"agentId": None}]
+    reads.note(seats)
+    assert calls == ["m1", "t1", "boom"]
+    m = reads.estimate("maniac", "three_bet", 0)
+    assert m.opportunities == 120 and m.value == pytest.approx((37 + 20 * 0.05) / 140)
+    assert reads.estimate("tag", "three_bet", 0).value < 0.1
+    assert reads.estimate("flaky", "three_bet", 0).opportunities == 0  # failed fetch: no read
+    assert reads.estimate("maniac", "fold_to_cbet", 1).opportunities == 0  # stat the arena lacks
+    reads.note(seats)
+    assert calls == ["m1", "t1", "boom", "boom"]  # cached ones are not fetched again
+    now[0] += 4000
+    reads.note(seats[:1])
+    assert calls[-1] == "m1"  # stale: fetched again
+
+
+def test_agent_reads_a_maniac_from_arena_stats():
+    from pokerbot.devfun.reads import ArenaReads
+    from pokerbot.multiway.agent import RingAgent
+
+    reads = ArenaReads(lambda aid: {"sampleSize": 300, "threeBetPct": 0.3 if aid == "m" else 0.05},
+                       background=False)
+    reads.note([{"agentId": "m", "agentName": "Maniac"}, {"agentId": "t", "agentName": "Tag"}])
+    agent = RingAgent({}, None, pf_defend=0.3)
+    agent.reads, agent.seat_names = reads, ["Maniac", "Tag", "us"]
+    assert [agent.is_maniac(s) for s in range(3)] == [True, False, False]

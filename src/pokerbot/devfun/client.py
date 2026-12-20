@@ -64,6 +64,7 @@ class Client:
         self.busy: cf.Future | None = None
         self.backoff = 0.0
         self.stop_reason: str | None = None
+        self.reads = None  # devfun.reads.ArenaReads, when the agents use opponent reads
 
     # ------------------------------------------------------------ plumbing
     def log(self, kind: str, data) -> None:
@@ -232,6 +233,8 @@ class Client:
                 tp = self.players[tid] = TablePlayer(self.agent_factory(), tid, seed=self.rng.randrange(2**31),
                                                      stats=self.stats)
             self.log("turn", table)
+            if self.reads is not None:
+                self.reads.note(table.get("seats"))
             body = self._decide(tp, table)
             st, data, hdr = self.api("POST", "/api/arena/texas/action", body)
             self.log("action", {"sent": body, "status": st, "body": data})

@@ -63,6 +63,8 @@ HU_BB = 100  # the heads-up engine's big blind
 OVERBET = 1.5  # pot fraction from which ``overbet_reads`` reads a bet
 STATION_VPIP = 0.6  # station_tilt: a player who voluntarily enters this share of pots or more ...
 STATION_HANDS = 30  # ... over at least this many hands (live: leaderboard stations 86-91%, the rest ~30%)
+MANIAC_3BET = 0.2  # pf_defend: a player who re-raises a single raise this often or more ...
+MANIAC_CHANCES = 15  # ... over at least this many chances (DevFun maniacs 3-bet ~31%, the rest 4-7%)
 _DUMMY = Deal(hole=((0, 1), (2, 3)), board=(4, 5, 6, 7, 8))
 
 
@@ -140,7 +142,8 @@ class RingAgent(TableAgent):
                  pf_purify: bool = False, pf_rank: bool = False, pf_deep_cap: bool = False,
                  hu_purify: float = 0.0, hu_overbet_floor: float = 0.0, models=None,
                  pf_no_limp: bool = False, station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
-                 station_hands: int = STATION_HANDS, name: str = "ring-agent"):
+                 station_hands: int = STATION_HANDS, pf_defend: float = 0.0, eq_bet: float = 2 / 3,
+                 eq_thin: float = 0.0, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
         self.rng = random.Random(seed)
@@ -155,6 +158,14 @@ class RingAgent(TableAgent):
         # First into the pot preflop, never limp: the blueprint's limp share moves to its
         # smallest open raise (DevFun's winners raise first in ~20% and rarely limp).
         self.pf_no_limp = pf_no_limp
+        # Facing a re-raise from a player the store (``reads``) has down as a maniac
+        # (MANIAC_3BET / MANIAC_CHANCES), the strongest hands holding this share of our
+        # range's fold mass call instead of folding (0: off).
+        self.pf_defend = pf_defend
+        self.pf_defends = 0
+        # Equity rule (pots of 3+ players): bet size as a pot fraction, and how much
+        # lower the equity needed to bet or raise for value is (0: as tuned).
+        self.eq_bet, self.eq_thin = eq_bet, eq_thin
         # Heads-up search: actions a hand plays less often than this are dropped and the
         # rest renormalised before sampling (0: off).  A short search leaves small,
         # noisy probabilities on every action, including all-ins of 20x the pot.
@@ -176,6 +187,7 @@ class RingAgent(TableAgent):
         self.station_vpip, self.station_hands = station_vpip, station_hands
         self.reads = None
         self._stations: dict = {}
+        self._maniacs: dict = {}
         self.station_solves = 0
         self._pf_mass_cache: dict = {}
         if search_seconds is not None and time_margin is None:
@@ -215,6 +227,7 @@ class RingAgent(TableAgent):
         self.seen = 0
         self.beliefs = np.ones((n, NUM_HOLES))
         self._stations = {}
+        self._maniacs: dict = {}
         self.pf = self.preflop.get(n)
         self.pf_node = 0
         self.pf_lost = self.pf is None
@@ -432,6 +445,46 @@ class RingAgent(TableAgent):
             return None
         return amts.index(0), min(raises, key=lambda e: amts[e])
 
+    def is_maniac(self, seat: int) -> bool:
+        """Whether the store has ``seat``'s player re-raising single raises at least
+        MANIAC_3BET of the time over MANIAC_CHANCES chances (cached per hand)."""
+        if seat not in self._maniacs:
+            name = self.seat_names[seat] if self.seat_names else None
+            yes = False
+            if self.reads is not None and name is not None:
+                est = self.reads.estimate(name, "three_bet", 0)
+                yes = est.opportunities >= MANIAC_CHANCES and est.value >= MANIAC_3BET
+            self._maniacs[seat] = yes
+        return self._maniacs[seat]
+
+    def _defend_columns(self, node: int):
+        """(fold edge, call edge, per-class share of fold moved to call) when we face
+        a re-raise whose raiser is a maniac, else None.  The share goes to the
+        strongest classes first until ``pf_defend`` of the range's fold mass moves."""
+        real = self.real
+        raisers = [s for s, a in real.history[PREFLOP] if a.kind == ActionType.RAISE]
+        if len(raisers) < 2 or real.to_call() <= 0 or not self.is_maniac(raisers[-1]):
+            return None
+        t = self.pf.tree
+        s0, k = int(t.child_start[node]), int(t.num_children[node])
+        amts = [int(t.edge_amount[s0 + e]) for e in range(k)]
+        if -1 not in amts or 0 not in amts:
+            return None
+        fold, call = amts.index(-1), amts.index(0)
+        mass = np.bincount(COMBO_CLASS, weights=self.beliefs[self.seat], minlength=169)
+        mass = mass * self._pf_table(node)[:, fold]
+        total = mass.sum()
+        if total <= 0:
+            return None
+        strong = np.argsort(-np.asarray(preflop_rank()))
+        hi = np.cumsum(mass[strong]) / total
+        lo = hi - mass[strong] / total
+        part = np.where(hi > lo, np.clip((self.pf_defend - lo) / np.maximum(hi - lo, 1e-12), 0, 1), 0.0)
+        share = np.zeros(169)
+        share[strong] = part
+        self.pf_defends += 1
+        return fold, call, share
+
     def _pf_act(self, hole) -> Action | None:
         if self.pf_lost:
             return None
@@ -446,11 +499,24 @@ class RingAgent(TableAgent):
             probs = probs.copy()
             probs[opener] += probs[call]
             probs[call] = 0.0
+        defend = self._defend_columns(node) if self.pf_defend > 0 and limp_to is None else None
+        if defend is not None:
+            fold, call, share = defend
+            cls = preflop_class(*hole)
+            probs = probs.copy()
+            moved = probs[fold] * share[cls]
+            probs[fold] -= moved
+            probs[call] += moved
         e = self.rng.choices(range(len(probs)), weights=probs)[0]
         amt = int(t.edge_amount[t.child_start[node] + e])
         if limp_to is not None and e == limp_to[1]:  # our range now holds the old limps too
             table = self._pf_table(node)
             self._pf_advance(self.seat, e, (table[COMBO_CLASS, e] + table[COMBO_CLASS, limp_to[0]], 1.0))
+        elif defend is not None and e in (defend[0], defend[1]):  # our range: the shifted columns
+            fold, call, share = defend
+            table = self._pf_table(node)
+            col = table[:, call] + share * table[:, fold] if e == call else (1 - share) * table[:, fold]
+            self._pf_advance(self.seat, e, (col[COMBO_CLASS], 1.0))
         else:
             self._pf_advance(self.seat, e)
         if amt < 0:
@@ -648,9 +714,9 @@ class RingAgent(TableAgent):
         b = real.raise_bounds()
         if to_call > 0:
             odds = to_call / (pot + to_call)
-            if b is not None and eq > 0.75 - 0.08 * (k - 1):
+            if b is not None and eq > 0.75 - 0.08 * (k - 1) - self.eq_thin:
                 return Action.raise_to(int(min(max(real.max_bet() + pot + to_call, b[0]), b[1])))
             return Action.call() if eq > odds + 0.05 else Action.fold()
-        if b is not None and eq > 0.6 - 0.07 * (k - 1):
-            return Action.raise_to(int(min(max(real.max_bet() + 2 * pot // 3, b[0]), b[1])))
+        if b is not None and eq > 0.6 - 0.07 * (k - 1) - self.eq_thin:
+            return Action.raise_to(int(min(max(real.max_bet() + round(self.eq_bet * pot), b[0]), b[1])))
         return Action.call()

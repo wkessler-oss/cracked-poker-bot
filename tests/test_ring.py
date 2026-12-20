@@ -268,3 +268,61 @@ def test_no_limp_opens_with_a_raise_instead(preflop3, small_blueprint, no_limp):
     assert (a.kind == Action.raise_to(1).kind) == no_limp
     if no_limp:
         assert agent.pf_node != 0 and not agent.pf_lost
+
+
+class _ThreeBetStore:  # three_bet counts by name: (re-raises, chances)
+    counts = {"maniac": (31, 100), "new": (5, 5), "tight": (5, 100)}
+
+    def estimate(self, name, stat, street):
+        from pokerbot.opponents.store import Estimate
+        assert (stat, street) == ("three_bet", 0)
+        k, n = self.counts.get(name, (0, 0))
+        return Estimate(k, n, prior=0.05, weight=20.0)
+
+
+def test_maniacs_are_read_from_the_store():
+    agent = RingAgent({}, None, pf_defend=0.3)
+    agent.seat_names = ["hero", "maniac", "new", "tight", None]
+    assert not agent.is_maniac(1)  # no store yet
+    agent._maniacs = {}
+    agent.reads = _ThreeBetStore()
+    assert [agent.is_maniac(s) for s in range(5)] == [False, True, False, False, False]
+
+
+class _Folder(RingAgent):
+    """Folds whenever the blueprint offers a fold (to exercise pf_defend)."""
+
+    def _pf_probs(self, node, hole):
+        t = self.pf.tree
+        s0, k = int(t.child_start[node]), int(t.num_children[node])
+        amts = t.edge_amount[s0:s0 + k]
+        p = np.zeros(k)
+        p[int(np.flatnonzero(amts == -1)[0]) if (amts == -1).any() else 0] = 1.0
+        return p
+
+
+@pytest.mark.parametrize("reraiser, defend, calls", [("maniac", 1.0, True), ("tight", 1.0, False),
+                                                      ("maniac", 0.0, False)])
+def test_defend_calls_a_maniacs_reraise(preflop3, small_blueprint, reraiser, defend, calls):
+    agent = _Folder({3: preflop3}, small_blueprint, seed=1, search_seconds=None, search_iters=5,
+                    equity_samples=20, pf_defend=defend)
+    rng = random.Random(4)
+    cards = rng.sample(range(52), 11)
+    hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
+    s = TableState.new_hand(TableConfig(), [2000] * 3, 0, hole, tuple(cards[6:]))
+    s.apply(Action.raise_to(50))  # button opens
+    s.apply(Action.raise_to(180))  # small blind re-raises
+    hero = s.to_act  # big blind
+    agent.new_hand(hero, 3, 0)
+    agent.seat_names = ["opener", reraiser, "hero"]
+    agent.reads = _ThreeBetStore()
+    a = agent.act(masked_view(s, hero))
+    assert (a.kind == Action.call().kind) == calls
+    assert not agent.pf_lost
+    assert (agent.pf_defends > 0) == (reraiser == "maniac" and defend > 0)
+
+
+def test_equity_rule_sizes_and_thresholds():
+    agent = RingAgent({}, None, eq_bet=1.0, eq_thin=0.05)
+    assert agent.eq_bet == 1.0 and agent.eq_thin == 0.05
+    assert RingAgent({}, None).eq_bet == pytest.approx(2 / 3)

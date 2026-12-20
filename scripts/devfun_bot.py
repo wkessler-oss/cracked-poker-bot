@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from pokerbot.devfun.client import BASE_URL, Client  # noqa: E402
 from pokerbot.devfun.mock import KEY, MockArena, serve  # noqa: E402
 from pokerbot.multiway.agent import RingAgent  # noqa: E402
+from pokerbot.devfun.reads import ArenaReads, api_fetch  # noqa: E402
 from pokerbot.multiway.bots import EquityBot, RingRandomBot  # noqa: E402
 from pokerbot.multiway.preflop import PreflopBlueprint  # noqa: E402
 from pokerbot.solver.blueprint import Blueprint  # noqa: E402
@@ -34,7 +35,19 @@ from pokerbot.solver.blueprint import Blueprint  # noqa: E402
 COMPETITIONS = {"playground": "cmxq52bem0d98o0017bxbvndo", "eval": "seed_poker_eval_s1"}
 
 
-def agent_factory(args):
+READ_OPTIONS = ("pf_defend", "station_tilt")  # RingAgent options that need opponent reads
+
+
+def agent_options(specs) -> dict:
+    """--agent-option name[=value] strings as RingAgent keyword arguments."""
+    out = {}
+    for spec in specs or []:
+        name, value = spec.partition("=")[::2]
+        out[name] = float(value) if value else True
+    return out
+
+
+def agent_factory(args, reads=None):
     preflop = {}
     for n in range(2, 7):
         f = Path(args.preflop_dir) / f"n{n}_{args.stack_bb}bb.npz"
@@ -44,8 +57,14 @@ def agent_factory(args):
     hu = Blueprint.load(Blueprint.latest(args.hu_blueprint))
     rng = random.Random(args.seed)
 
+    options = agent_options(args.agent_option)
+    if options:
+        print(f"agent options: {options}")
+
     def make() -> RingAgent:
-        return RingAgent(preflop, hu, seed=rng.randrange(2**31), search_seconds=args.search_seconds)
+        agent = RingAgent(preflop, hu, seed=rng.randrange(2**31), search_seconds=args.search_seconds, **options)
+        agent.reads = reads
+        return agent
 
     print("warming up ...")
     make().warmup()  # compiles the numba code once for every agent
@@ -81,10 +100,17 @@ def main() -> None:
     p.add_argument("--base-url", default=BASE_URL)
     p.add_argument("--log", default=None, help="append every request and response (key redacted) here")
     p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--agent-option", action="append", default=[],
+                   help="a RingAgent option, name[=value] (repeatable), e.g. pf_defend=0.3; "
+                        "options that need opponent reads use the arena's public agent stats")
     args = p.parse_args()
     competition = COMPETITIONS.get(args.competition, args.competition)
     benchmark = args.competition == "eval" or competition == COMPETITIONS["eval"]
-    make = agent_factory(args)
+    fetch = []  # filled once the client exists: reads fetch through its api()
+    reads = None
+    if any(o in agent_options(args.agent_option) for o in READ_OPTIONS):
+        reads = ArenaReads(lambda agent_id: fetch[0](agent_id) if fetch else None)
+    make = agent_factory(args, reads)
     rng = random.Random(args.seed)
     if args.mock:
         arena = MockArena(lambda s: EquityBot() if s % 2 else RingRandomBot(s), seed=rng.randrange(2**31),
@@ -93,6 +119,8 @@ def main() -> None:
         client = Client(KEY, competition, make, base_url=url, log_path=args.log, search_cap=args.search_seconds,
                         margin=args.margin, poll_seconds=0.0, max_hands=args.hands or 50,
                         max_hours=args.hours, allow_rebuy=True, benchmark=benchmark, seed=rng.randrange(2**31))
+        client.reads = reads
+        fetch.append(api_fetch(client.api, competition))
         try:
             client.run()
         finally:
@@ -107,6 +135,8 @@ def main() -> None:
                     search_cap=args.search_seconds, margin=args.margin, poll_seconds=args.poll_seconds,
                     max_hands=args.hands, max_hours=args.hours, allow_rebuy=args.allow_free_rebuy,
                     benchmark=benchmark, seed=rng.randrange(2**31))
+    client.reads = reads
+    fetch.append(api_fetch(client.api, competition))
     client.run()
     report(client)
 
