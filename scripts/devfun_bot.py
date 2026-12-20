@@ -83,15 +83,16 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=None)
     args = p.parse_args()
     competition = COMPETITIONS.get(args.competition, args.competition)
+    benchmark = args.competition == "eval" or competition == COMPETITIONS["eval"]
     make = agent_factory(args)
     rng = random.Random(args.seed)
     if args.mock:
         arena = MockArena(lambda s: EquityBot() if s % 2 else RingRandomBot(s), seed=rng.randrange(2**31),
-                          competition=competition)
+                          competition=competition, benchmark_hands=(args.hands or 50) if benchmark else 0)
         server, url = serve(arena)
         client = Client(KEY, competition, make, base_url=url, log_path=args.log, search_cap=args.search_seconds,
                         margin=args.margin, poll_seconds=0.0, max_hands=args.hands or 50,
-                        max_hours=args.hours, allow_rebuy=True, seed=rng.randrange(2**31))
+                        max_hours=args.hours, allow_rebuy=True, benchmark=benchmark, seed=rng.randrange(2**31))
         try:
             client.run()
         finally:
@@ -105,7 +106,7 @@ def main() -> None:
     client = Client(key, competition, make, base_url=args.base_url, log_path=args.log,
                     search_cap=args.search_seconds, margin=args.margin, poll_seconds=args.poll_seconds,
                     max_hands=args.hands, max_hours=args.hours, allow_rebuy=args.allow_free_rebuy,
-                    seed=rng.randrange(2**31))
+                    benchmark=benchmark, seed=rng.randrange(2**31))
     client.run()
     report(client)
 

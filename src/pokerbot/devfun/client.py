@@ -5,6 +5,9 @@ skill's advice); for each table where we must act (most urgent first) the
 ``TablePlayer`` decides in a worker thread with a hard deadline (the action
 clock minus a margin), the answer goes to ``POST /texas/action``, and when
 nothing is seated or queued the client joins again (``POST /texas/join``).
+Benchmark competitions (Eval: a fixed number of hands against a reference
+panel) use ``/texas/benchmark/start`` and ``/texas/benchmark/status``
+instead of join and pending-actions; the run stops when the match ends.
 A busted bankroll stops the client unless rebuys were allowed by the owner
 (``allow_rebuy``): even a free rebuy is the owner's call, and a paid one
 (HTTP 402) always stops.  401/403 stop too (bad key, or the competition
@@ -18,6 +21,7 @@ import json
 import random
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .hand import Stats, TablePlayer
@@ -35,8 +39,8 @@ class Client:
     def __init__(self, key: str, competition_id: str, agent_factory, *, base_url: str = BASE_URL,
                  log_path: str | None = None, search_cap: float = 4.0, margin: float = 3.0,
                  poll_seconds: float = 2.0, max_hands: int | None = None, max_hours: float | None = None,
-                 allow_rebuy: bool = False, seed: int | None = None, sleep=time.sleep, clock=time.time,
-                 out=print):
+                 allow_rebuy: bool = False, benchmark: bool = False, seed: int | None = None,
+                 sleep=time.sleep, clock=time.time, out=print):
         self.key = key
         self.competition = competition_id
         self.agent_factory = agent_factory
@@ -46,6 +50,9 @@ class Client:
         self.poll = poll_seconds
         self.max_hands, self.max_hours = max_hands, max_hours
         self.allow_rebuy = allow_rebuy
+        self.benchmark = benchmark
+        self.match: dict | None = None  # the benchmark match, when there is one
+        self.query = "?competitionId=" + urllib.parse.quote(competition_id)
         self.rng = random.Random(seed)
         self.sleep, self.clock, self.out = sleep, clock, out
         self.stats = Stats()
@@ -101,7 +108,10 @@ class Client:
         return self.stop_reason
 
     def tick(self) -> None:
-        st, data, hdr = self.api("GET", "/api/arena/texas/pending-actions")
+        if self.benchmark:
+            self.tick_benchmark()
+            return
+        st, data, hdr = self.api("GET", "/api/arena/texas/pending-actions" + self.query)
         if not self._ok(st, data, hdr, "pending-actions"):
             return
         self._track(data)
@@ -116,6 +126,44 @@ class Client:
         if p and p.get("chipState") == "busted":
             self.rebuy()
         self.join()
+
+    def tick_benchmark(self) -> None:
+        st, data, hdr = self.api("GET", "/api/arena/texas/benchmark/status" + self.query)
+        m = data.get("match") if st == 200 else None
+        if st not in (200, 404) and not self._ok(st, data, hdr, "benchmark/status"):
+            return
+        if m is None or (m.get("status") != "Running" and self.match is None):
+            self.start_benchmark()
+            return
+        if m != self.match:
+            if not self.match or m.get("completedHands") != self.match.get("completedHands"):
+                self.out(f"benchmark: {m.get('completedHands')}/{m.get('targetHands')} hands, "
+                         f"raw {m.get('rawBbPer100')} bb/100, adjusted {m.get('adjustedBbPer100')}")
+            self.match = m
+            self.log("match", m)
+            self.stats.hands = int(m.get("completedHands") or 0)
+        for tid in [k for k in self.players if k != m.get("currentTableId")]:
+            self.finished.append(tid)
+            self.log("table_done", {"table": tid, "notes": self.players.pop(tid).notes})
+        if m.get("status") != "Running":
+            raise Stop(f"benchmark {m.get('status')}: {m.get('completedHands')} hands, raw "
+                       f"{m.get('rawBbPer100')} bb/100, adjusted {m.get('adjustedBbPer100')}"
+                       + (f", error {m.get('error')}" if m.get("error") else ""))
+        table = data.get("table")
+        if table:
+            self.act(table)
+
+    def start_benchmark(self) -> None:
+        st, data, hdr = self.api("POST", "/api/arena/texas/benchmark/start", {"competitionId": self.competition})
+        self.log("benchmark_start", {"status": st, "body": data})
+        if st == 402:
+            raise Stop("the benchmark wants a payment (402): not allowed (simulated play only)")
+        if st == 403:
+            raise Stop(f"benchmark refused (403): {data.get('error') or data}")
+        if self._ok(st, data, hdr, "benchmark/start"):
+            self.match = data.get("match")
+            if data.get("table"):
+                self.act(data["table"])
 
     def _ok(self, st: int, data: dict, hdr: dict, what: str) -> bool:
         if st == 200:

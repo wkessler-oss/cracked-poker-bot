@@ -23,7 +23,7 @@ def _play(arena, hero_factory, tables=40, seed=1):
                                    {"competitionId": arena.competition})
         assert status == 200, out
         while True:
-            status, pend = arena.handle("GET", "/api/arena/texas/pending-actions", {"x-arena-api-key": KEY}, None)
+            status, pend = arena.handle("GET", "/api/arena/texas/pending-actions?competitionId=comp_mock", {"x-arena-api-key": KEY}, None)
             if not pend["tables"]:
                 break
             t = pend["tables"][0]
@@ -58,10 +58,10 @@ def test_heads_up_and_deep_stacks():
 def test_missed_events_send_the_decision_to_the_fallback():
     arena = MockArena(_opponents, seed=11, bankroll=1000, min_opponents=5, max_opponents=5)
     arena.handle("POST", "/api/arena/texas/join", {"x-arena-api-key": KEY}, {"competitionId": arena.competition})
-    _, pend = arena.handle("GET", "/api/arena/texas/pending-actions", {"x-arena-api-key": KEY}, None)
+    _, pend = arena.handle("GET", "/api/arena/texas/pending-actions?competitionId=comp_mock", {"x-arena-api-key": KEY}, None)
     while not pend["tables"]:  # find a hand where we act
         arena.handle("POST", "/api/arena/texas/join", {"x-arena-api-key": KEY}, {"competitionId": arena.competition})
-        _, pend = arena.handle("GET", "/api/arena/texas/pending-actions", {"x-arena-api-key": KEY}, None)
+        _, pend = arena.handle("GET", "/api/arena/texas/pending-actions?competitionId=comp_mock", {"x-arena-api-key": KEY}, None)
     t = json.loads(json.dumps(pend["tables"][0]))
     t["recentEvents"] = [e for e in t["recentEvents"] if e["type"] != "BlindPosted"]
     tp = TablePlayer(EquityBot(), t["tableId"])
@@ -112,7 +112,7 @@ def test_a_timeout_hands_the_rest_of_the_hand_to_the_fallback():
     found = None
     for _ in range(30):
         arena.handle("POST", "/api/arena/texas/join", {"x-arena-api-key": KEY}, {"competitionId": arena.competition})
-        _, pend = arena.handle("GET", "/api/arena/texas/pending-actions", {"x-arena-api-key": KEY}, None)
+        _, pend = arena.handle("GET", "/api/arena/texas/pending-actions?competitionId=comp_mock", {"x-arena-api-key": KEY}, None)
         if pend["tables"]:
             found = pend["tables"][0]
             break
@@ -124,7 +124,7 @@ def test_a_timeout_hands_the_rest_of_the_hand_to_the_fallback():
     assert tp.started and tp.stats.agent_decisions == 1
     table.apply(table.hero, Action.call(), timeout=True)  # ... but the arena times us out instead
     table.advance()
-    _, pend = arena.handle("GET", "/api/arena/texas/pending-actions", {"x-arena-api-key": KEY}, None)
+    _, pend = arena.handle("GET", "/api/arena/texas/pending-actions?competitionId=comp_mock", {"x-arena-api-key": KEY}, None)
     if pend["tables"]:
         tp.decide(pend["tables"][0])
         assert tp.agent_off and tp.stats.fallback_decisions == 1
@@ -170,3 +170,29 @@ def test_bad_key_stops_the_client():
     finally:
         server.shutdown()
     assert "401" in reason
+
+
+def test_eval_benchmark_runs_to_the_target_and_stops(tmp_path):
+    arena = MockArena(_opponents, seed=6, benchmark_hands=30)
+    server, url = serve(arena)
+    try:
+        c = Client(KEY, arena.competition, EquityBot, base_url=url, poll_seconds=0.0, benchmark=True, seed=2,
+                   out=lambda m: None)
+        reason = c.run()
+    finally:
+        server.shutdown()
+    assert reason.startswith("benchmark Completed: 30 hands")
+    assert arena.match["completedHands"] == 30 and arena.hands == 30
+    assert c.stats.fallback_decisions == 0, c.stats.reasons
+    assert c.stats.rejected == 0
+
+
+def test_a_paid_benchmark_is_never_entered():
+    arena = MockArena(_opponents, seed=6, benchmark_hands=30, benchmark_paid=True)
+    server, url = serve(arena)
+    try:
+        reason = Client(KEY, arena.competition, EquityBot, base_url=url, poll_seconds=0.0, benchmark=True,
+                        out=lambda m: None).run()
+    finally:
+        server.shutdown()
+    assert "402" in reason and arena.match is None

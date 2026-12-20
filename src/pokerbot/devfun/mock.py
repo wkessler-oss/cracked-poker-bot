@@ -1,7 +1,9 @@
 """A local stand-in for the DevFun Arena poker API (tests and dry runs).
 
 Implements the endpoints the client uses (``/texas/join``,
-``/texas/pending-actions``, ``/texas/action``, ``/texas/rebuy``) with the
+``/texas/pending-actions?competitionId=``, ``/texas/action``, ``/texas/rebuy``,
+and with ``benchmark_hands`` the Eval endpoints ``/texas/benchmark/start``
+and ``/texas/benchmark/status``) with the
 shapes of ``GET /api/arena/__introspection``: one hand per table, the latest
 20 events per snapshot, street "to-amounts", bet vs raise vs all-in, the
 ``x-arena-api-key`` header.  Opponents are ``TableAgent``s that act at once.
@@ -14,6 +16,7 @@ from __future__ import annotations
 import json
 import random
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ..cards import card_to_str
@@ -27,12 +30,13 @@ EVENTS_KEPT = 20
 
 
 class _Table:
-    def __init__(self, arena: "MockArena", number: int):
+    def __init__(self, arena: "MockArena", number: int, bench: bool = False):
         self.arena = arena
+        self.bench = bench  # an Eval hand: 100bb for everyone, the bankroll is not touched
         rng = arena.rng
         self.id = f"tbl_{number}"
         self.number = number
-        k = rng.randint(arena.min_opponents, arena.max_opponents)
+        k = 5 if bench else rng.randint(arena.min_opponents, arena.max_opponents)
         nums = sorted(rng.sample(range(1, 7), k + 1))
         self.hero_num = rng.choice(nums)
         dealer = rng.choice(nums)
@@ -41,14 +45,19 @@ class _Table:
         self.names, self.bots = {}, {}
         stacks = []
         for d, num in enumerate(self.order):
+            bb = arena.config.big_blind
             if num == self.hero_num:
                 self.names[num] = arena.hero_name
-                stacks.append(arena.bankroll if arena.stack_cap is None else min(arena.bankroll, arena.stack_cap))
+                if bench:
+                    stacks.append(100 * bb)
+                else:
+                    stacks.append(arena.bankroll if arena.stack_cap is None else min(arena.bankroll, arena.stack_cap))
             else:
                 self.names[num] = f"bot{num}"
                 self.bots[d] = arena.opponent_factory(rng.randrange(2**31))
-                stacks.append(rng.randint(40, 300) * arena.config.big_blind)
-        arena.bankroll -= stacks[self.order.index(self.hero_num)]
+                stacks.append(100 * bb if bench else rng.randint(40, 300) * bb)
+        if not bench:
+            arena.bankroll -= stacks[self.order.index(self.hero_num)]
         deck = rng.sample(range(52), 2 * len(nums) + 5)
         hole = [(deck[2 * d], deck[2 * d + 1]) for d in range(len(nums))]
         self.state = TableState.new_hand(arena.config, stacks, 0, hole, deck[-5:])
@@ -115,7 +124,8 @@ class _Table:
         self._event("TableEnded", "Showdown")
         self.status = "Completed"
         h = self.hero
-        self.arena.bankroll += self.state.stacks[h] + pay[h]
+        if not self.bench:
+            self.arena.bankroll += self.state.stacks[h] + pay[h]
         self.arena.hands += 1
         self.arena.net.append(pay[h])
 
@@ -209,7 +219,8 @@ class MockArena:
     def __init__(self, opponent_factory, *, seed: int = 0, bankroll: int = 1000, stack_cap: int | None = None,
                  config: TableConfig = TableConfig(5, 10), min_opponents: int = 1, max_opponents: int = 5,
                  reasoning_required: bool = False, clock_ms: int = 30_000, competition: str = "comp_mock",
-                 free_rebuy: bool = True, hero_name: str = "hero"):
+                 free_rebuy: bool = True, hero_name: str = "hero", benchmark_hands: int = 0,
+                 benchmark_paid: bool = False):
         self.opponent_factory = opponent_factory
         self.rng = random.Random(seed)
         self.initial = bankroll
@@ -222,6 +233,8 @@ class MockArena:
         self.competition = competition
         self.free_rebuy = free_rebuy
         self.hero_name = hero_name
+        self.benchmark_hands, self.benchmark_paid = benchmark_hands, benchmark_paid
+        self.match: dict | None = None
         self.tables: list[_Table] = []
         self.joined = False
         self.rebuys = 0
@@ -248,12 +261,68 @@ class MockArena:
                 "totalChips": total, "chipState": state, "totalHands": self.hands,
                 "handsWon": sum(1 for x in self.net if x > 0)}
 
+    def _bench_update(self) -> None:
+        """Settle the current Eval hand into the match and deal the next one."""
+        m = self.match
+        t = self.tables[-1] if self.tables else None
+        if m is None or m["status"] != "Running":
+            return
+        if t is not None and t.status == "Completed" and t.id == m["currentTableId"]:
+            m["completedHands"] += 1
+            m["rawChipDelta"] += self.net[-1]
+            m["rawBbPer100"] = m["rawChipDelta"] / m["completedHands"] / self.config.big_blind * 100
+            m["currentTableId"] = None
+        while m["currentTableId"] is None and m["completedHands"] < m["targetHands"]:
+            nt = _Table(self, len(self.tables) + 1, bench=True)
+            self.tables.append(nt)
+            if nt.status == "Completed":  # over before our turn
+                m["completedHands"] += 1
+                m["rawChipDelta"] += self.net[-1]
+                m["rawBbPer100"] = m["rawChipDelta"] / m["completedHands"] / self.config.big_blind * 100
+            else:
+                m["currentTableId"] = nt.id
+        if m["completedHands"] >= m["targetHands"]:
+            m.update(status="Completed", phase="completed", currentTableId=None)
+        else:
+            m["phase"] = "waiting_user"
+
+    def _bench_view(self) -> dict:
+        m = self.match
+        t = next((x for x in self.tables if m and x.id == m["currentTableId"]), None)
+        return {"match": dict(m) if m else None, "table": t.snapshot(True) if t else None,
+                "participant": self.participant()}
+
     def handle(self, method: str, path: str, headers: dict, body: dict | None) -> tuple[int, dict]:
         with self.lock:
             self.requests.append((method, path))
+            path, _, qs = path.partition("?")
+            query = {k: v[0] for k, v in urllib.parse.parse_qs(qs).items()}
             if headers.get("x-arena-api-key") != KEY:
                 return 401, {"error": "unauthorized"}
             body = body or {}
+            if path.startswith("/api/arena/texas/benchmark/"):
+                if not self.benchmark_hands:
+                    return 404, {"error": "not a benchmark competition"}
+                comp = body.get("competitionId") if method == "POST" else query.get("competitionId")
+                if comp != self.competition:
+                    return 400, {"error": "competitionId required"}
+                if path.endswith("/start") and method == "POST":
+                    if self.benchmark_paid:
+                        return 402, {"error": "payment required", "paymentReference": "ref_mock"}
+                    if self.match is None or self.match["status"] != "Running":
+                        self.match = {"id": "match_1", "competitionId": self.competition, "agentId": "agent_hero",
+                                      "status": "Running", "phase": "queued", "targetHands": self.benchmark_hands,
+                                      "completedHands": 0, "rawChipDelta": 0, "rawBbPer100": 0.0,
+                                      "adjustedChipDelta": None, "adjustedBbPer100": None,
+                                      "currentTableId": None, "startedAt": 0, "endedAt": None, "error": None}
+                    self._bench_update()
+                    return 200, self._bench_view()
+                if path.endswith("/status") and method == "GET":
+                    if self.match is None:
+                        return 404, {"error": "no benchmark match"}
+                    self._bench_update()
+                    return 200, self._bench_view()
+                return 404, {"error": "no route"}
             if method == "POST" and path == "/api/arena/texas/join":
                 if body.get("competitionId") != self.competition:
                     return 404, {"error": "competition not found"}
@@ -266,6 +335,8 @@ class MockArena:
                 return 200, {"kind": "queued", "lobby": {"position": 1, "total": 1, "joinedAt": 0},
                              "participant": self.participant()}
             if method == "GET" and path == "/api/arena/texas/pending-actions":
+                if query.get("competitionId") != self.competition:
+                    return 400, {"error": "Error", "message": "querystring must have required properties competitionId"}
                 t = self._active()
                 acting = t is not None and t.state.to_act == t.hero
                 return 200, {
@@ -281,7 +352,10 @@ class MockArena:
                 err = t.hero_action(body)
                 if err:
                     return 400, {"error": err}
-                return 200, {"table": t.snapshot(True), "participant": self.participant()}
+                snap = t.snapshot(True)
+                if t.bench:
+                    self._bench_update()
+                return 200, {"table": snap, "participant": self.participant()}
             if method == "POST" and path == "/api/arena/texas/rebuy":
                 if not self.free_rebuy:
                     return 402, {"error": "payment required", "paymentReference": "ref_mock"}
@@ -300,8 +374,7 @@ def serve(arena: MockArena, port: int = 0):
         def _go(self, method):
             n = int(self.headers.get("content-length") or 0)
             body = json.loads(self.rfile.read(n)) if n else None
-            path = self.path.split("?")[0]
-            status, out = arena.handle(method, path, {k.lower(): v for k, v in self.headers.items()}, body)
+            status, out = arena.handle(method, self.path, {k.lower(): v for k, v in self.headers.items()}, body)
             data = json.dumps(out).encode()
             self.send_response(status)
             self.send_header("content-type", "application/json")
