@@ -370,3 +370,22 @@ def test_reseeding_makes_runs_independent_of_earlier_draws():
     # Each hand's draws come from (seed, deal, rotation, seat), not from what came before.
     assert np.array_equal(run(1, True), run(2, True))
     assert not np.array_equal(run(1, False), run(2, False))
+
+
+@pytest.mark.parametrize("flat3, callers, reraises", [(0.0, False, False), (1.0, False, True),
+                                                       (1.0, True, False)])
+def test_flat_calls_become_three_bets(preflop3, small_blueprint, flat3, callers, reraises):
+    agent = _Limper({3: preflop3}, small_blueprint, seed=1, search_seconds=None, search_iters=5,
+                    equity_samples=20, pf_flat3=flat3)  # _Limper always calls when it can
+    rng = random.Random(4)
+    cards = rng.sample(range(52), 11)
+    hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
+    s = TableState.new_hand(TableConfig(), [2000] * 3, 0, hole, tuple(cards[6:]))
+    s.apply(Action.raise_to(50))  # button opens
+    if callers:
+        s.apply(Action.call())  # small blind calls
+    hero = s.to_act
+    agent.new_hand(hero, 3, 0)
+    a = agent.act(masked_view(s, hero))
+    assert (a.kind == Action.raise_to(1).kind) == reraises
+    assert not agent.pf_lost

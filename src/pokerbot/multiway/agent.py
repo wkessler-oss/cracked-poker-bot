@@ -143,7 +143,7 @@ class RingAgent(TableAgent):
                  hu_purify: float = 0.0, hu_overbet_floor: float = 0.0, models=None,
                  pf_no_limp: bool = False, station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
                  station_hands: int = STATION_HANDS, pf_defend: float = 0.0, pf_light3: float = 0.0,
-                 pf_open: float = 0.0, eq_bet: float = 2 / 3,
+                 pf_flat3: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
                  eq_thin: float = 0.0, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
@@ -167,6 +167,9 @@ class RingAgent(TableAgent):
         # Facing one raise and no callers, the strongest hands holding this share of
         # our range's fold mass re-raise (the smallest size) instead (0: off).
         self.pf_light3 = pf_light3
+        # Facing one raise and no callers, the strongest hands holding this share of
+        # our range's calls re-raise (the smallest size) instead of flatting (0: off).
+        self.pf_flat3 = pf_flat3
         # First in, the strongest hands holding this share of the fold mass open
         # (the smallest size) instead of folding (0: off).
         self.pf_open = pf_open
@@ -466,15 +469,16 @@ class RingAgent(TableAgent):
         return self._maniacs[seat]
 
     def _shift_columns(self, node: int):
-        """(fold edge, target edge, per-class share of fold moved to the target) for
-        the first preflop fold shift that applies here, else None:
+        """(source edge, target edge, per-class share of the source moved to the
+        target) for the first preflop shift that applies here, else None:
 
         pf_defend   a maniac re-raised (two or more raises): fold -> call
+        pf_flat3    one raise and no callers yet: call -> the smallest re-raise
         pf_light3   one raise and no callers yet: fold -> the smallest re-raise
         pf_open     first in (only folds before us): fold -> the smallest open
 
         The share goes to the strongest classes first until that option's share of
-        our range's fold mass at the node has moved."""
+        our range's mass on the source edge at the node has moved."""
         real = self.real
         if real.to_call() <= 0:
             return None
@@ -487,21 +491,22 @@ class RingAgent(TableAgent):
             return None
         raises = [e for e in range(k) if amts[e] > 0]
         smallest = min(raises, key=lambda e: amts[e]) if raises else None
-        target = None
+        target, src = None, amts.index(-1)
+        lone = len(raisers) == 1 and smallest is not None and not any(a.kind == ActionType.CALL for _, a in pre)
         if self.pf_defend > 0 and len(raisers) >= 2 and 0 in amts and self.is_maniac(raisers[-1]):
             target, frac = amts.index(0), self.pf_defend
             self.pf_defends += 1
-        elif self.pf_light3 > 0 and len(raisers) == 1 and smallest is not None \
-                and not any(a.kind == ActionType.CALL for _, a in pre):
+        elif self.pf_flat3 > 0 and lone and 0 in amts:
+            target, frac, src = smallest, self.pf_flat3, amts.index(0)
+        elif self.pf_light3 > 0 and lone:
             target, frac = smallest, self.pf_light3
         elif self.pf_open > 0 and not raisers and smallest is not None \
                 and all(a.kind == ActionType.FOLD for _, a in pre):
             target, frac = smallest, self.pf_open
         if target is None:
             return None
-        fold = amts.index(-1)
         mass = np.bincount(COMBO_CLASS, weights=self.beliefs[self.seat], minlength=169)
-        mass = mass * self._pf_table(node)[:, fold]
+        mass = mass * self._pf_table(node)[:, src]
         total = mass.sum()
         if total <= 0:
             return None
@@ -512,7 +517,7 @@ class RingAgent(TableAgent):
         share = np.zeros(169)
         share[strong] = part
         self.pf_shifts += 1
-        return fold, target, share
+        return src, target, share
 
     def _pf_act(self, hole) -> Action | None:
         if self.pf_lost:
@@ -528,14 +533,14 @@ class RingAgent(TableAgent):
             probs = probs.copy()
             probs[opener] += probs[call]
             probs[call] = 0.0
-        shifting = self.pf_defend > 0 or self.pf_light3 > 0 or self.pf_open > 0
+        shifting = self.pf_defend > 0 or self.pf_flat3 > 0 or self.pf_light3 > 0 or self.pf_open > 0
         shift = self._shift_columns(node) if shifting and limp_to is None else None
         if shift is not None:
-            fold, target, share = shift
+            src, target, share = shift
             cls = preflop_class(*hole)
             probs = probs.copy()
-            moved = probs[fold] * share[cls]
-            probs[fold] -= moved
+            moved = probs[src] * share[cls]
+            probs[src] -= moved
             probs[target] += moved
         e = self.rng.choices(range(len(probs)), weights=probs)[0]
         amt = int(t.edge_amount[t.child_start[node] + e])
@@ -543,9 +548,9 @@ class RingAgent(TableAgent):
             table = self._pf_table(node)
             self._pf_advance(self.seat, e, (table[COMBO_CLASS, e] + table[COMBO_CLASS, limp_to[0]], 1.0))
         elif shift is not None and e in (shift[0], shift[1]):  # our range: the shifted columns
-            fold, target, share = shift
+            src, target, share = shift
             table = self._pf_table(node)
-            col = table[:, target] + share * table[:, fold] if e == target else (1 - share) * table[:, fold]
+            col = table[:, target] + share * table[:, src] if e == target else (1 - share) * table[:, src]
             self._pf_advance(self.seat, e, (col[COMBO_CLASS], 1.0))
         else:
             self._pf_advance(self.seat, e)
