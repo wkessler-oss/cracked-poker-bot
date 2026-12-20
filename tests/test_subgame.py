@@ -120,3 +120,32 @@ def test_search_tree_contains_blueprint_river_actions(preset):
                     st.apply(Action.raise_to(st.pot))  # facing a bet of one pot
                 bp = {a.amount for a in abstract_actions(st, PRESETS[preset])}
                 assert bp <= {a.amount for a in abstract_actions(st, SEARCH_RIVER)}
+
+
+def test_fold_lock_cuts_bluffs_and_leaves_overbets_alone():
+    from pokerbot.search.subgame import fold_lock
+
+    s = river_state(1)
+    plain = Subgame(s, np.ones((2, 1326)))
+    t = plain.tree
+    r = int(t.player[0])  # the bettor; its opponent is locked
+    lock = fold_lock(t, 1 - r)
+    for n in t.decision_nodes():
+        to_call = int(t.committed[n].max() - t.committed[n, t.player[n]])
+        before = int(t.committed[n].sum()) - to_call
+        locked = lock[n, 0] >= 0
+        assert not locked or (t.player[n] == 1 - r and 0 < to_call <= before)
+        if t.player[n] == 1 - r and to_call > before:
+            assert not locked  # overbets (here: the all-in) stay at equilibrium
+    assert (lock[:, 0] >= 0).any()
+
+    tilted = Subgame(s, np.ones((2, 1326)), fold_tilt=0.5, locked=1 - r)
+    plain.solve(300)
+    tilted.solve(300)
+    s0, k = int(t.child_start[0]), int(t.num_children[0])
+    bets = t.edge_amount[s0 : s0 + k] > 0
+    weakest = plain.order[np.argsort(plain.strength[plain.order])][: plain.n_valid // 4]
+    bluff = [sg.strategy(0)[weakest][:, bets].sum(axis=1).mean() for sg in (plain, tilted)]
+    assert bluff[1] < bluff[0] / 2  # against a station we stop bluffing ...
+    over = bets & (t.edge_amount[s0 : s0 + k] - t.committed[0, r] > s.pot)
+    assert tilted.strategy(0)[plain.order][:, over].sum(axis=1).mean() < 0.05  # ... without shoving

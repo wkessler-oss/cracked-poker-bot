@@ -116,9 +116,12 @@ def main():
             agent = RingAgent(pf, hu, seed=1, search_seconds=args.search_seconds, name="hero", **kw)
             agent.warmup()
             observer = None
-            if option == "models" and on:
+            if on and option in ("models", "station_tilt"):  # options that read the opponent store
                 store = OpponentStore(exclude={"hero"})
-                agent.models = PreflopModel(store)
+                if option == "models":
+                    agent.models = PreflopModel(store)
+                else:
+                    agent.reads = store
                 observer = StoreFeeder(store)
             agents, pick = make_field(name, args.seed, pf, hu, args.search_seconds, args.opponents)
             res[on] = bb100(ring_match(agent, agents, args.deals, seed=args.seed, pick=pick,

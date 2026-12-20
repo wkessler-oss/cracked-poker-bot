@@ -58,7 +58,7 @@ from ..solver.flat_mccfr import tree_arrays
 from ..search.river_pack import pack_river_subgames
 from ..search.subgame import FRAME as SUB_FRAME
 from ..search.subgame import MAX_DEPTH as SUB_MAX_DEPTH
-from ..search.subgame import board_strengths, cfr_plus
+from ..search.subgame import NO_LOCK, board_strengths, cfr_plus
 from .match import MatchResult
 
 BOARD_SEEN = (0, 3, 4, 5)
@@ -199,7 +199,7 @@ def _solve_river(root, strength, order, n_valid, bot, bot_pub, opp_pub, iters, h
     sreg[:n_slots] = 0.0
     savg[:n_slots] = 0.0
     cfr_plus(iters, 0, ranges, (skind, splayer, scommitted, scs, snc, schild), soff, sreg, savg,
-             order, strength, n_valid, hole_cards, sbuf, scardbuf, sout, root)
+             order, strength, n_valid, hole_cards, sbuf, scardbuf, sout, NO_LOCK, 0.0, root)
 
 
 @nb.njit

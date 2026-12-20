@@ -122,11 +122,12 @@ def _showdown_values(ro, stake, order, strength, n_valid, hole_cards, cardbuf, o
 
 @nb.njit
 def _cfv(n, p, ro, rs, t, mode, kind, player, committed, cs, nc, child, off, reg, avg,
-         order, strength, n_valid, hole_cards, buf, depth, cardbuf, out):
+         order, strength, n_valid, hole_cards, buf, depth, cardbuf, out, lock, tilt):
     """Counterfactual values for traverser p's hands at node n, written to ``out``.
 
     mode CFR: update regrets/averages; BEST_RESPONSE: p maximises, opponent
     plays its average; EVALUATE: both play their average strategies.
+    ``lock``/``tilt``: see ``fold_lock`` (tilt 0: no lock).
     """
     kd = kind[n]
     if kd == FOLD:
@@ -157,6 +158,10 @@ def _cfv(n, p, ro, rs, t, mode, kind, player, committed, cs, nc, child, off, reg
             for a in range(k):
                 x = reg[rb + a]
                 buf[base + a, h] = ((x if x > 0.0 else 0.0) / total) if total > 0.0 else 1.0 / k
+            if tilt > 0.0 and lock[n, 0] >= 0:
+                x = tilt * buf[base + lock[n, 0], h]
+                buf[base + lock[n, 0], h] -= x
+                buf[base + lock[n, 1], h] += x
         else:
             for a in range(k):
                 total += avg[rb + a]
@@ -171,11 +176,11 @@ def _cfv(n, p, ro, rs, t, mode, kind, player, committed, cs, nc, child, off, reg
                     tmp[h] = rs[h] * buf[base + a, h]
                 _cfv(child[cs[n] + a], p, ro, tmp, t, mode, kind, player, committed, cs, nc, child,
                      off, reg, avg, order, strength, n_valid, hole_cards, buf, depth + 1, cardbuf,
-                     buf[base + MAXK + a])
+                     buf[base + MAXK + a], lock, tilt)
             else:
                 _cfv(child[cs[n] + a], p, ro, rs, t, mode, kind, player, committed, cs, nc, child,
                      off, reg, avg, order, strength, n_valid, hole_cards, buf, depth + 1, cardbuf,
-                     buf[base + MAXK + a])
+                     buf[base + MAXK + a], lock, tilt)
         for m in range(n_valid):
             h = order[m]
             if mode == BEST_RESPONSE:
@@ -205,7 +210,7 @@ def _cfv(n, p, ro, rs, t, mode, kind, player, committed, cs, nc, child, off, reg
             tmp[h] = ro[h] * buf[base + a, h]
         _cfv(child[cs[n] + a], p, tmp, rs, t, mode, kind, player, committed, cs, nc, child,
              off, reg, avg, order, strength, n_valid, hole_cards, buf, depth + 1, cardbuf,
-             buf[base + MAXK + a])
+             buf[base + MAXK + a], lock, tilt)
         for m in range(n_valid):
             h = order[m]
             out[h] += buf[base + MAXK + a, h]
@@ -213,30 +218,64 @@ def _cfv(n, p, ro, rs, t, mode, kind, player, committed, cs, nc, child, off, reg
 
 @nb.njit
 def cfr_plus(iters, t0, ranges, tarr, off, reg, avg, order, strength, n_valid, hole_cards, buf, cardbuf, out,
-             root=0):
+             lock, tilt, root=0):
     """Run ``iters`` CFR+ iterations from node ``root``, numbered from t0 + 1."""
     kind, player, committed, cs, nc, child = tarr
     for i in range(iters):
         t = float(t0 + i + 1)
         for p in range(2):
             _cfv(root, p, ranges[1 - p], ranges[p], t, CFR, kind, player, committed, cs, nc, child,
-                 off, reg, avg, order, strength, n_valid, hole_cards, buf, 0, cardbuf, out)
+                 off, reg, avg, order, strength, n_valid, hole_cards, buf, 0, cardbuf, out, lock, tilt)
 
 
 @nb.njit
-def root_values(mode, ranges, tarr, off, reg, avg, order, strength, n_valid, hole_cards, buf, cardbuf, out):
+def root_values(mode, ranges, tarr, off, reg, avg, order, strength, n_valid, hole_cards, buf, cardbuf, out,
+                lock, tilt):
     """(sum_h r_p[h] * cfv_p[h]) for p = 0, 1 under ``mode`` (BR or EVALUATE)."""
     kind, player, committed, cs, nc, child = tarr
     res = np.zeros(2)
     for p in range(2):
         _cfv(0, p, ranges[1 - p], ranges[p], 0.0, mode, kind, player, committed, cs, nc, child,
-             off, reg, avg, order, strength, n_valid, hole_cards, buf, 0, cardbuf, out)
+             off, reg, avg, order, strength, n_valid, hole_cards, buf, 0, cardbuf, out, lock, tilt)
         s = 0.0
         for m in range(n_valid):
             h = order[m]
             s += ranges[p, h] * out[h]
         res[p] = s
     return res
+
+
+NO_LOCK = np.full((1, 2), -1, np.int64)  # with tilt 0 the lock table is never read
+
+
+LOCK_MAX_BET = 1.0  # fold_lock: bets (to call over the pot before them) above this are not locked
+
+
+def fold_lock(tree, player: int, max_bet: float = LOCK_MAX_BET) -> np.ndarray:
+    """(num_nodes, 2) [fold child, call child] where ``player`` faces a bet of at most
+    ``max_bet`` times the pot and may fold or call, else -1.
+
+    A node-lock toward calling: while solving, ``tilt`` of that player's fold
+    probability is moved to the call, so the solver answers an opponent that
+    folds less than the equilibrium.  The opponent still adapts its other
+    choices.  Our average strategy then bluffs less and bets thinner for value.
+    Overbets are left alone: a lock there has the solver shove 30x the pot
+    for value, but a station calls small bets too often, not huge ones.
+    """
+    lock = np.full((tree.num_nodes, 2), -1, np.int64)
+    for n in tree.decision_nodes():
+        q = int(tree.player[n])
+        if q != player:
+            continue
+        to_call = int(tree.committed[n].max()) - int(tree.committed[n, q])
+        before = int(tree.committed[n].sum()) - to_call
+        if to_call <= 0 or to_call > max_bet * before:
+            continue
+        s0, k = int(tree.child_start[n]), int(tree.num_children[n])
+        amounts = [int(tree.edge_amount[s0 + e]) for e in range(k)]
+        if -1 in amounts and 0 in amounts:
+            lock[n] = amounts.index(-1), amounts.index(0)
+    return lock
 
 
 @nb.njit(cache=True)
@@ -254,9 +293,11 @@ def pair_mass(ranges, order, n_valid, hole_cards, cardbuf):
 class Subgame:
     """One street of real-time search rooted at a live state (river: to the end)."""
 
-    def __init__(self, root, ranges: np.ndarray, abstraction=SEARCH_RIVER, board=None):
+    def __init__(self, root, ranges: np.ndarray, abstraction=SEARCH_RIVER, board=None, *,
+                 fold_tilt: float = 0.0, locked: int = -1):
         """``board`` overrides ``root.board`` (agents track betting on a
-        card-free replica of the game and pass the real board here)."""
+        card-free replica of the game and pass the real board here).
+        ``fold_tilt`` > 0 node-locks seat ``locked`` toward calling (``fold_lock``)."""
         if root.street != 3:
             raise NotImplementedError("depth-limited subgames before the river come later")
         self.root = root
@@ -279,11 +320,13 @@ class Subgame:
         self.buf = np.zeros((MAX_DEPTH * FRAME, NUM_HOLES))
         self.cardbuf = np.zeros(104)
         self.out = np.zeros(NUM_HOLES)
+        self.tilt = float(fold_tilt) if locked in (0, 1) else 0.0
+        self.lock = fold_lock(t, locked) if self.tilt > 0 else NO_LOCK
         self.iterations = 0
 
     def _args(self):
         return (self.ranges, self.tarr, self.off, self.reg, self.avg, self.order, self.strength,
-                self.n_valid, HOLE_CARDS, self.buf, self.cardbuf, self.out)
+                self.n_valid, HOLE_CARDS, self.buf, self.cardbuf, self.out, self.lock, self.tilt)
 
     def solve(self, iterations: int) -> None:
         cfr_plus(iterations, self.iterations, *self._args())

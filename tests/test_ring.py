@@ -222,3 +222,22 @@ def test_only_rare_overbets_are_dropped():
     d = drop_rare(s, big, 0.25)
     assert np.allclose(d[0], np.array([0.018, 0.783, 0.151, 0]) / 0.952)  # the rare shove is gone
     assert np.allclose(d[1], s[1]) and np.allclose(d[2], s[2])  # frequent shoves stay
+
+
+def test_stations_are_read_from_the_store():
+    from pokerbot.opponents.store import Estimate
+
+    class Store:  # vpip counts by name: (voluntary hands, hands)
+        counts = {"loose": (80, 100), "new": (10, 10), "tight": (25, 100)}
+
+        def estimate(self, name, stat, street):
+            assert (stat, street) == ("vpip", 0)
+            k, n = self.counts.get(name, (0, 0))
+            return Estimate(k, n, prior=0.3, weight=20.0)
+
+    agent = RingAgent({}, None, station_tilt=0.5)
+    agent.seat_names = ["hero", "loose", "new", "tight", None]
+    assert not agent.is_station(1)  # no store yet
+    agent._stations = {}
+    agent.reads = Store()
+    assert [agent.is_station(s) for s in range(5)] == [False, True, False, False, False]

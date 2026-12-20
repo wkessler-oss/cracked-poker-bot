@@ -61,6 +61,8 @@ PF_THIN_MASS = 5_000.0  # pf_rank: nodes whose median strategy weight per hand c
 PF_DEEP = 1.2  # pf_deep_cap: a tree all-in is a raise to the tree's stack when ours is deeper than this
 HU_BB = 100  # the heads-up engine's big blind
 OVERBET = 1.5  # pot fraction from which ``overbet_reads`` reads a bet
+STATION_VPIP = 0.6  # station_tilt: a player who voluntarily enters this share of pots or more ...
+STATION_HANDS = 30  # ... over at least this many hands (live: leaderboard stations 86-91%, the rest ~30%)
 _DUMMY = Deal(hole=((0, 1), (2, 3)), board=(4, 5, 6, 7, 8))
 
 
@@ -137,7 +139,8 @@ class RingAgent(TableAgent):
                  multiway_reads: bool = False, overbet_reads: bool = False, pf_safe: bool = False,
                  pf_purify: bool = False, pf_rank: bool = False, pf_deep_cap: bool = False,
                  hu_purify: float = 0.0, hu_overbet_floor: float = 0.0, models=None,
-                 name: str = "ring-agent"):
+                 station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
+                 station_hands: int = STATION_HANDS, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
         self.rng = random.Random(seed)
@@ -161,6 +164,16 @@ class RingAgent(TableAgent):
         self.models = models
         self.seat_names: list | None = None
         self.model_updates = 0
+        # Station exploit: in heads-up search against a player the opponent store
+        # (``reads``, an OpponentStore) has seen voluntarily put chips in preflop at
+        # least ``station_vpip`` of the time over ``station_hands`` hands, the search
+        # moves ``station_tilt`` of that player's fold probability to calling
+        # (search.subgame.fold_lock).  0: off.
+        self.station_tilt = station_tilt
+        self.station_vpip, self.station_hands = station_vpip, station_hands
+        self.reads = None
+        self._stations: dict = {}
+        self.station_solves = 0
         self._pf_mass_cache: dict = {}
         if search_seconds is not None and time_margin is None:
             time_margin = max(0.05, 0.05 * search_seconds)
@@ -198,6 +211,7 @@ class RingAgent(TableAgent):
         self.real: TableState | None = None
         self.seen = 0
         self.beliefs = np.ones((n, NUM_HOLES))
+        self._stations = {}
         self.pf = self.preflop.get(n)
         self.pf_node = 0
         self.pf_lost = self.pf is None
@@ -544,16 +558,31 @@ class RingAgent(TableAgent):
             amt = b[1]  # all-in for the effective stack is all-in for the shorter player
         return Action.raise_to(amt)
 
+    def is_station(self, seat: int) -> bool:
+        """Whether the store has ``seat``'s player down as a station (cached per hand)."""
+        if seat not in self._stations:
+            name = self.seat_names[seat] if self.seat_names else None
+            yes = False
+            if self.reads is not None and name is not None:
+                est = self.reads.estimate(name, "vpip", 0)
+                yes = est.opportunities >= self.station_hands and est.value >= self.station_vpip
+            self._stations[seat] = yes
+        return self._stations[seat]
+
     def _solve(self, state: HUNLState, view: TableState, deadline) -> None:
         hu = self.hu
         ranges = np.stack([self.beliefs[hu.ip], self.beliefs[hu.oop]])
         board = [c for c in view.board if c >= 0]
+        me = hu.hu_seat(self.seat)
+        opp = hu.oop if self.seat == hu.ip else hu.ip
+        tilt = self.station_tilt if self.station_tilt > 0 and self.is_station(opp) else 0.0
         if state.street == HU_RIVER:
-            sub = Subgame(state, ranges, SEARCH_RIVER, board=np.asarray(board, np.int64))
+            sub = Subgame(state, ranges, SEARCH_RIVER, board=np.asarray(board, np.int64),
+                          fold_tilt=tilt, locked=1 - me)
         else:
-            sub = DepthLimitedSubgame(state, ranges, self.hu_bp, searcher=hu.hu_seat(self.seat),
+            sub = DepthLimitedSubgame(state, ranges, self.hu_bp, searcher=me,
                                       board=board, k_cont=self.k_cont, runouts=self.runouts,
-                                      rng=self.rng)
+                                      rng=self.rng, fold_tilt=tilt)
         for p in range(2):
             tot = sub.ranges[p].sum()
             if tot > 0:
@@ -577,6 +606,7 @@ class RingAgent(TableAgent):
             self.sub = None
             return
         self.hu_solves += 1
+        self.station_solves += tilt > 0
         self.solve_iterations += sub.iterations
         self.sub, self.sub_node = sub, 0
 

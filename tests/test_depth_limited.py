@@ -118,3 +118,14 @@ def test_leaf_mapping_prefers_anchor_descendants(small_blueprint):
     node, scale = idx.map_leaf(2, 400, anchor)
     assert anchor < node < idx.end[anchor] and t.street[node] == 2
     assert scale == pytest.approx(400 / t.committed[node, 0])
+
+
+def test_full_fold_lock_never_folds_at_locked_nodes(small_blueprint):
+    deal = Deal.sample(random.Random(6))
+    sub = DepthLimitedSubgame(_state(2, deal), np.ones((2, 1326)), small_blueprint, searcher=1,
+                              board=deal.board, rng=random.Random(0), fold_tilt=1.0)
+    sub.solve(30)
+    rows = np.flatnonzero(sub.lock[:, 0] >= 0)
+    assert len(rows) and all(sub.tree.player[n] == 0 for n in rows)  # only the searcher's opponent
+    for n in rows:
+        assert sub.strategy(n)[sub.order, sub.lock[n, 0]].max() == 0.0

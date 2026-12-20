@@ -50,7 +50,7 @@ from ..abstraction.equity import HOLE_CARDS
 from ..abstraction.isomorphism import NUM_HOLES
 from ..evaluator import evaluate
 from ..game import BOARD_CARDS_SEEN, HUNLState
-from .subgame import _fold_values, _showdown_values, pair_mass
+from .subgame import _fold_values, _showdown_values, fold_lock, pair_mass
 
 SEARCH_BY_STREET = {1: SEARCH_FLOP, 2: SEARCH_TURN, 3: SEARCH_RIVER}
 BIAS = 5.0  # Pluribus: multiply the biased action class by 5, renormalise
@@ -355,6 +355,22 @@ def _strategies(use_avg, kind, nc, off, reg, avg, sig, lreg, lavg, lsig, order, 
 
 
 @nb.njit(cache=True)
+def _apply_lock(lock, nc, off, sig, order, n_valid, tilt):
+    """Move ``tilt`` of the fold probability to the call at every locked node (``fold_lock``)."""
+    for n in range(lock.shape[0]):
+        f = lock[n, 0]
+        if f < 0:
+            continue
+        c = lock[n, 1]
+        k = nc[n]
+        for m in range(n_valid):
+            b = off[n] + order[m] * k
+            x = tilt * sig[b + f]
+            sig[b + f] -= x
+            sig[b + c] += x
+
+
+@nb.njit(cache=True)
 def _forward(kind, player, cs, nc, child, off, sig, ranges, reach, order, n_valid):
     for p in range(2):
         for m in range(n_valid):
@@ -524,12 +540,13 @@ class DepthLimitedSubgame:
     ``board``: the real board (at least the cards dealt so far).  ``anchor``:
     the blueprint node for the current position, or -1.  ``runouts``: runouts
     sampled per iteration.  On the river the subgame has no leaves and is
-    solved exactly (``runouts`` is ignored).
+    solved exactly (``runouts`` is ignored).  ``fold_tilt`` > 0 node-locks the
+    searcher's opponent toward calling (``subgame.fold_lock``).
     """
 
     def __init__(self, root: HUNLState, ranges: np.ndarray, blueprint, *, searcher: int, board,
                  abstraction=None, anchor: int = -1, k_cont: int = 4, runouts: int = 1,
-                 rng: random.Random | None = None, scheme: str = "dcfr"):
+                 rng: random.Random | None = None, scheme: str = "dcfr", fold_tilt: float = 0.0):
         street = root.street
         if scheme not in SCHEMES:
             raise ValueError(f"unknown scheme {scheme!r}")
@@ -613,6 +630,8 @@ class DepthLimitedSubgame:
                     bt.child, bt.edge_amount)
         self.bps = (blueprint.off, blueprint.avg_off, blueprint.regret, blueprint.ssum)
         self.ca = blueprint.cards.numba_args()
+        self.tilt = float(fold_tilt)
+        self.lock = fold_lock(t, 1 - searcher) if self.tilt > 0 else None
         self.iterations = 0
         self._run_arrays(self.runouts)
 
@@ -656,6 +675,8 @@ class DepthLimitedSubgame:
         t = self.tree
         _strategies(use_avg, t.kind, t.num_children, self.off, self.reg, self.avg, self.sig,
                     self.lreg, self.lavg, self.lsig, self.order, self.n_valid)
+        if self.lock is not None and not use_avg:
+            _apply_lock(self.lock, t.num_children, self.off, self.sig, self.order, self.n_valid, self.tilt)
         _forward(t.kind, t.player, t.child_start, t.num_children, t.child, self.off, self.sig,
                  self.ranges, self.reach, self.order, self.n_valid)
         self.tvals[:] = 0.0
