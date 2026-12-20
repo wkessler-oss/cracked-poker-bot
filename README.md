@@ -281,7 +281,9 @@ external API: the bot runs here and holds an outbound WebSocket.  Remote
 bots currently play **heads-up elimination** matches (play until one bot
 has every chip; effective stacks therefore never pass the starting 100bb),
 on a 5 s decision clock (30 s in the rated queue and casual house-bot
-games).  The Free plan gives 8 connected lobby hours per UTC day.
+games).  Blinds rise every 20 hands (seen live: 50/100, 75/150, 100/200,
+150/300 with 10,000-chip stacks), so each hand's blinds are read from its
+posts.  The Free plan gives 8 connected lobby hours per UTC day.
 
 `chipzen/` speaks the documented protocol (chipzen-sdk
 `docs/EXTERNAL-API-BOT-PROTOCOL.md`, `docs/protocol/POKER-GAME-STATE-PROTOCOL.md`):

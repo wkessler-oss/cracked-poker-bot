@@ -182,3 +182,67 @@ def test_the_token_never_reaches_the_log(tmp_path):
     asyncio.run(go())
     text = log.read_text()
     assert "turn_request" in text and TOKEN not in text and "<token>" in text
+
+
+# Hand 21 of a live rated match (2026-12-20): the blinds had risen to 75/150 while
+# game_config still said 50/100, and the replica's pot was 75 short.
+LIVE_START = {**MATCH_START, "game_config": {**MATCH_START["game_config"], "starting_stack": 10000,
+                                             "small_blind": 50, "big_blind": 100}}
+HAND_21 = {"type": "turn_request", "match_id": MID, "seat": 0, "request_id": "req_c1d875a4de7e", "timeout_ms": 30000,
+           "valid_actions": ["fold", "call", "raise"], "state": {
+               "hand_number": 21, "phase": "preflop", "board": [], "your_hole_cards": ["3h", "3s"], "pot": 225,
+               "your_stack": 8568, "opponent_stacks": [11207], "to_call": 75, "min_raise": 300, "max_raise": 8643,
+               "action_history": [H(0, "post_small_blind", 75), H(1, "post_big_blind", 150)]}}
+
+
+def test_risen_blinds_are_read_from_the_posts():
+    agent = Scripted([Action.raise_to(300)])
+    p = MatchPlayer(agent, MID)
+    out = play(p, [LIVE_START, HAND_21])
+    assert p.stats.fallback_decisions == 0 and out[0]["params"] == {"amount": 300}
+    assert agent.views[0].config.big_blind == 150
+
+
+def test_an_all_in_blind_post_does_not_set_the_level():
+    p = MatchPlayer(Scripted([]), MID)
+    p.config = p._blinds([H(0, "post_small_blind", 75), H(1, "post_big_blind", 120)], [9000, 120])
+    assert (p.config.small_blind, p.config.big_blind) == (75, 150)  # the big blind was all-in
+    p.config = p._blinds([H(0, "post_small_blind", 40), H(1, "post_big_blind", 40)], [40, 40])
+    assert (p.config.small_blind, p.config.big_blind) == (75, 150)  # both all-in: the last level
+
+
+def test_whole_matches_across_blind_levels():
+    res, client = _run_mock(lambda: RingCallBot(), RingCallBot(), matches=2, hand_cap=90, seed=11)
+    assert res.hands > 45  # several blind levels were played
+    assert sum(r["fallback_decisions"] for r in client.results) == 0
+
+
+def test_to_call_above_our_stack_is_not_a_disagreement():
+    """Live, hand 47: to_call 1212 with 499 behind (the server caps the call itself)."""
+    hist = [H(0, "post_small_blind", 100), H(1, "post_big_blind", 200), H(0, "call", 100), H(1, "check", 0),
+            H(1, "raise", 200, "flop"), H(0, "raise", 733, "flop"), H(1, "call", 533, "flop"),
+            H(1, "raise", 1212, "turn")]
+    turn = {"type": "turn_request", "match_id": MID, "seat": 0, "request_id": "r47", "timeout_ms": 30000,
+            "valid_actions": ["fold", "call"], "state": {
+                "hand_number": 47, "phase": "turn", "board": ["2c", "7d", "9h", "Js"], "your_hole_cards": ["Ah", "Kd"],
+                "pot": 3078, "your_stack": 499, "opponent_stacks": [16423], "to_call": 1212, "min_raise": 2424,
+                "max_raise": 499, "action_history": hist}}
+    p = MatchPlayer(Scripted([Action.call()]), MID)
+    out = play(p, [LIVE_START, turn])
+    assert p.stats.fallback_decisions == 0 and out[0]["action"] == "call"
+
+
+def test_a_live_rated_match_replays_without_disagreements():
+    """Every turn of a live rated match (2026-12-20, blinds rising every 20 hands)."""
+    import json
+    from pathlib import Path
+
+    frames = [json.loads(line) for line in (Path(__file__).parent / "data" / "chipzen_rated_match.jsonl").open()]
+    p = MatchPlayer(RingCallBot(), frames[0]["match_id"])
+    turns = bad = 0
+    for f in frames:
+        _, turn = p.handle(f)
+        if turn is not None:
+            turns += 1
+            bad += p.rebuild(turn) is not None
+    assert turns == 158 and bad == 0

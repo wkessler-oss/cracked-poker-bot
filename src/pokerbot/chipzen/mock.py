@@ -40,11 +40,12 @@ class MockResult:
 
 
 class MockChipzen:
-    def __init__(self, opponent: TableAgent, *, matches: int = 1, starting_stack: int = 1000,
-                 blinds: tuple[int, int] = (5, 10), seed: int = 0, hand_cap: int = 200,
+    def __init__(self, opponent: TableAgent, *, matches: int = 1, starting_stack: int = 10_000,
+                 blinds: tuple[int, int] = (50, 100), level_hands: int = 20, seed: int = 0, hand_cap: int = 200,
                  turn_timeout_ms: int = 5000, drop_at_turn: int | None = None, bot_id: str = "bot-1"):
         self.opponent = opponent
         self.n_matches, self.stack, self.blinds = matches, starting_stack, blinds
+        self.level_hands = level_hands  # blinds rise every this many hands (0: never)
         self.rng = random.Random(seed)
         self.hand_cap, self.turn_timeout_ms = hand_cap, turn_timeout_ms
         self.drop_at_turn = drop_at_turn
@@ -52,6 +53,14 @@ class MockChipzen:
         self.result = MockResult()
         self.sockets: dict[str, asyncio.Queue] = {}  # match id -> queue of new match sockets
         self.done = asyncio.Event()
+
+    def level(self, hand: int) -> TableConfig:
+        """Blinds for a hand: Chipzen raises them every 20 hands (seen live: 50/100,
+        75/150, 100/200, 150/300, ...); later levels here continue the same steps."""
+        steps = (1, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)
+        k = 0 if not self.level_hands else min((hand - 1) // self.level_hands, len(steps) - 1)
+        sb, bb = self.blinds
+        return TableConfig(int(sb * steps[k]), int(bb * steps[k]))
 
     # ------------------------------------------------------------ routing
     async def handler(self, ws) -> None:
@@ -170,7 +179,6 @@ class _Match:
         srv = self.srv
         rng = srv.rng
         sb, bb = srv.blinds
-        config = TableConfig(sb, bb)
         stacks = [srv.stack, srv.stack]
         names = {self.me: "remote", 1 - self.me: getattr(srv.opponent, "name", "house")}
         await self.send({"type": "match_start", "seats": [
@@ -182,7 +190,7 @@ class _Match:
         hand = 0
         while min(stacks) > 0 and hand < srv.hand_cap:
             hand += 1
-            await self._hand(hand, dealer, stacks, config)
+            await self._hand(hand, dealer, stacks, srv.level(hand))
             dealer = 1 - dealer
         srv.result.hands += hand
         srv.result.remote_net += stacks[self.me] - srv.stack
@@ -264,7 +272,7 @@ class _Match:
                    "hand_number": hand, "phase": PHASE_NAMES[s.street],
                    "board": [card_to_str(c) for c in s.visible_board()], "your_hole_cards": mine,
                    "pot": s.pot, "your_stack": s.remaining(d),
-                   "opponent_stacks": [s.remaining(1 - d)], "to_call": to_call,
+                   "opponent_stacks": [s.remaining(1 - d)], "to_call": s.max_bet() - s.street_bet[d],
                    "min_raise": s.max_bet() + max(s.last_raise_inc, s.config.big_blind),
                    "max_raise": hi, "action_history": list(hist)}}
         resend = True

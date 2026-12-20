@@ -16,7 +16,8 @@ middle of a hand loses nothing.  ``round_start`` stacks, when we saw them,
 are only a cross-check.  Seats with chips are mapped, starting at the dealer
 and in increasing seat number (the protocol's clockwise), onto the dense
 seats of ``TableState``; heads-up the dealer posts the small blind, as in
-the engine.
+the engine.  The blinds come from each hand's posts, never from
+``game_config`` alone: they rise during a match.
 
 Checks.  After the rebuild, the replica must have us to act, with the
 server's pot, our stack, the amount to call and the raise range.  Any
@@ -171,6 +172,7 @@ class MatchPlayer:
             if list(rs["stacks"]) != start:
                 return f"start stacks {start}, round_start {rs['stacks']}"
         seats = [s for s in range(n) if start[s] > 0]
+        self.config = self._blinds(hist, start)
         dealer = self._dealer(st, hist, seats)
         if dealer not in seats:
             return f"dealer {dealer}"
@@ -207,15 +209,36 @@ class MatchPlayer:
         if PHASES.get(st.get("phase")) != state.street:
             return f"phase {st.get('phase')}, replica on street {state.street}"
         d = state.to_act
-        for name, mine in (("pot", state.pot), ("your_stack", state.remaining(d)), ("to_call", state.to_call(d))):
+        for name, mine in (("pot", state.pot), ("your_stack", state.remaining(d))):
             if isinstance(st.get(name), int) and st[name] != mine:
                 return f"{name} {st[name]}, replica {mine}"
+        if isinstance(st.get("to_call"), int):  # the server does not cap to_call at our stack (seen live)
+            theirs = min(st["to_call"], state.remaining(d))
+            if theirs != state.to_call(d):
+                return f"to_call {st['to_call']}, replica {state.to_call(d)}"
         b = state.raise_bounds()
         if "raise" in turn.valid_actions and b is not None:
             lo = min(st.get("min_raise", b[0]), st.get("max_raise", b[1]))
             if (lo, st.get("max_raise", b[1])) != b:
                 return f"raise range {lo}-{st.get('max_raise')}, replica {b}"
         return None
+
+    def _blinds(self, hist: list[dict], start: list[int]) -> TableConfig:
+        """This hand's blinds, from its posts: Chipzen raises the blinds during a match
+        (every 20 hands, seen live), so ``game_config`` only has the first level.  A
+        post that put the poster all-in says nothing about the level; then the other
+        post (blinds are 1:2) or the last level seen decides."""
+        sb = next((e for e in hist if e.get("action") == "post_small_blind"), None)
+        bb = next((e for e in hist if e.get("action") == "post_big_blind"), None)
+        sb_ok = sb is not None and int(sb["amount"]) < start[sb["seat"]]
+        bb_ok = bb is not None and int(bb["amount"]) < start[bb["seat"]]
+        if sb_ok and bb_ok:
+            return TableConfig(int(sb["amount"]), int(bb["amount"]))
+        if bb_ok:
+            return TableConfig(int(bb["amount"]) // 2, int(bb["amount"]))
+        if sb_ok:
+            return TableConfig(int(sb["amount"]), 2 * int(sb["amount"]))
+        return self.config
 
     def _dealer(self, st: dict, hist: list[dict], seats: list[int]) -> int | None:
         rs = self.round_start
@@ -327,7 +350,7 @@ class MatchPlayer:
     def fallback(self, turn: Turn) -> tuple[str, int | None]:
         """Equity against random hands, versus the price (also the client's backstop answer)."""
         valid, st = turn.valid_actions, turn.state
-        to_call = int(st.get("to_call") or 0)
+        to_call = min(int(st.get("to_call") or 0), int(st.get("your_stack") or 0))  # uncapped on the wire
         pot = max(int(st.get("pot") or 0), 1)
         opps = max(1, sum(1 for x in st.get("opponent_stacks") or [] if x > 0))
         hole = self._cards(st.get("your_hole_cards"))
