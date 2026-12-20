@@ -73,6 +73,10 @@ async def run_live(args, agent) -> None:
 
         agent.models = PreflopModel(store)
         print("opponent models on")
+    if args.station_tilt > 0:  # station exploit: node-lock stations toward calling in heads-up search
+        agent.station_tilt = args.station_tilt
+        agent.reads = store
+        print(f"station exploit on (tilt {args.station_tilt})")
     client = Client(session, key, url=args.url, max_hands=args.hands, think_seconds=args.think_seconds,
                     log_path=args.log, api=API, on_rules=lambda r: save_rules(args.rules_file, r),
                     on_message=hook)
@@ -155,6 +159,8 @@ def main() -> None:
     p.add_argument("--think-seconds", type=float, default=40.0, help="backstop per decision (server: 45 s)")
     p.add_argument("--url", default=URL)
     p.add_argument("--models", action="store_true", help="use opponent models in belief updates (step 3)")
+    p.add_argument("--station-tilt", type=float, default=0.0,
+                   help="share of a station's folds moved to calls in heads-up search (0: off)")
     p.add_argument("--log", default=None, help="append every message to this JSON-lines file")
     p.add_argument("--seed", type=int, default=None)
     args = p.parse_args()
