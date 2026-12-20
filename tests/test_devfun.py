@@ -1,0 +1,172 @@
+import json
+import random
+
+import pytest
+
+from pokerbot.devfun import chat
+from pokerbot.devfun.client import Client
+from pokerbot.devfun.hand import TablePlayer, parse_cards
+from pokerbot.devfun.mock import KEY, MockArena, serve
+from pokerbot.game import Action
+from pokerbot.multiway.bots import EquityBot, RingCallBot, RingRandomBot
+
+
+def _opponents(seed):
+    return EquityBot() if seed % 2 else RingRandomBot(seed)
+
+
+def _play(arena, hero_factory, tables=40, seed=1):
+    """Play ``tables`` hands against the mock in-process; returns the shared stats."""
+    players, stats = {}, None
+    for _ in range(tables):
+        status, out = arena.handle("POST", "/api/arena/texas/join", {"x-arena-api-key": KEY},
+                                   {"competitionId": arena.competition})
+        assert status == 200, out
+        while True:
+            status, pend = arena.handle("GET", "/api/arena/texas/pending-actions", {"x-arena-api-key": KEY}, None)
+            if not pend["tables"]:
+                break
+            t = pend["tables"][0]
+            tp = players.get(t["tableId"])
+            if tp is None:
+                tp = players[t["tableId"]] = TablePlayer(hero_factory(), t["tableId"], seed=seed, stats=stats)
+                stats = tp.stats
+            body = tp.decide(t)
+            status, out = arena.handle("POST", "/api/arena/texas/action", {"x-arena-api-key": KEY}, body)
+            assert status == 200, (out, body)
+            tp.on_sent(body)
+        if arena.participant()["chipState"] == "busted":
+            arena.handle("POST", "/api/arena/texas/rebuy", {"x-arena-api-key": KEY}, {})
+    return stats, players
+
+
+@pytest.mark.parametrize("hero", [EquityBot, RingCallBot, lambda: RingRandomBot(3)])
+def test_the_replica_matches_every_snapshot(hero):
+    arena = MockArena(_opponents, seed=5, bankroll=1000, reasoning_required=True)
+    stats, players = _play(arena, hero, tables=60)
+    assert arena.hands == 60
+    assert stats.agent_decisions > 60
+    assert stats.fallback_decisions == 0, stats.reasons
+
+
+def test_heads_up_and_deep_stacks():
+    arena = MockArena(_opponents, seed=8, bankroll=20_000, min_opponents=1, max_opponents=1)
+    stats, _ = _play(arena, EquityBot, tables=40)
+    assert stats.fallback_decisions == 0, stats.reasons
+
+
+def test_missed_events_send_the_decision_to_the_fallback():
+    arena = MockArena(_opponents, seed=11, bankroll=1000, min_opponents=5, max_opponents=5)
+    arena.handle("POST", "/api/arena/texas/join", {"x-arena-api-key": KEY}, {"competitionId": arena.competition})
+    _, pend = arena.handle("GET", "/api/arena/texas/pending-actions", {"x-arena-api-key": KEY}, None)
+    while not pend["tables"]:  # find a hand where we act
+        arena.handle("POST", "/api/arena/texas/join", {"x-arena-api-key": KEY}, {"competitionId": arena.competition})
+        _, pend = arena.handle("GET", "/api/arena/texas/pending-actions", {"x-arena-api-key": KEY}, None)
+    t = json.loads(json.dumps(pend["tables"][0]))
+    t["recentEvents"] = [e for e in t["recentEvents"] if e["type"] != "BlindPosted"]
+    tp = TablePlayer(EquityBot(), t["tableId"])
+    body = tp.decide(t)
+    assert tp.stats.fallback_decisions == 1 and "no" in tp.stats.reasons
+    assert body["action"] in ("fold", "check", "call", "bet", "raise", "all-in") and body["message"]
+
+
+def test_wire_mapping_bet_raise_all_in():
+    tp = TablePlayer(EquityBot(), "t")
+    opening = {"canFold": False, "canCheck": True, "canCall": False, "canBet": True, "canRaise": False,
+               "callChips": 0, "betRange": {"min": 10, "max": 500}, "raiseRange": None,
+               "canAllIn": True, "allInToAmount": 500}
+    facing = dict(opening, canFold=True, canCheck=False, canCall=True, canBet=False, canRaise=True,
+                  callChips=40, betRange=None, raiseRange={"min": 80, "max": 500})
+    assert tp.to_wire({"allowedActions": opening}, Action.raise_to(60)) == ("bet", 60)
+    assert tp.to_wire({"allowedActions": opening}, Action.raise_to(5)) == ("bet", 10)
+    assert tp.to_wire({"allowedActions": opening}, Action.raise_to(500)) == ("all-in", 500)
+    assert tp.to_wire({"allowedActions": opening}, Action.call()) == ("check", None)
+    assert tp.to_wire({"allowedActions": opening}, Action.fold()) == ("check", None)
+    assert tp.to_wire({"allowedActions": facing}, Action.raise_to(120)) == ("raise", 120)
+    assert tp.to_wire({"allowedActions": facing}, Action.call()) == ("call", None)
+    assert tp.to_wire({"allowedActions": facing}, Action.fold()) == ("fold", None)
+    short = dict(facing, canRaise=False, raiseRange=None, allInToAmount=60, callChips=60)
+    assert tp.to_wire({"allowedActions": short}, Action.raise_to(200)) == ("all-in", 60)
+
+
+def test_chat_never_names_our_cards_and_varies():
+    rng = random.Random(0)
+    c = chat.Chat(rng)
+    board = parse_cards(["Ah", "7h", "7d"])
+    lines = []
+    for action in ("bet", "raise", "call", "check", "fold", "all-in") * 5:
+        ctx = chat.Context(action=action, street=1, board=board, pot=120, to_call=40, amount=90,
+                           in_position=True, players=3)
+        m = c.message(ctx)
+        assert 1 <= len(m) <= 500
+        assert "Kc" not in m and "Qs" not in m  # no card strings at all
+        lines.append(m)
+        r = chat.reasoning(ctx)
+        assert r.startswith("{") and r.endswith("}") and len(r) <= 150
+    assert len(set(lines)) > 15
+    assert chat.board_features(board)[:2] == ["paired", "AK-high"] or "paired" in chat.board_features(board)
+
+
+def test_a_timeout_hands_the_rest_of_the_hand_to_the_fallback():
+    arena = MockArena(lambda s: RingCallBot(), seed=2, bankroll=1000, min_opponents=1, max_opponents=1)
+    found = None
+    for _ in range(30):
+        arena.handle("POST", "/api/arena/texas/join", {"x-arena-api-key": KEY}, {"competitionId": arena.competition})
+        _, pend = arena.handle("GET", "/api/arena/texas/pending-actions", {"x-arena-api-key": KEY}, None)
+        if pend["tables"]:
+            found = pend["tables"][0]
+            break
+        # hand over before our turn: keep going
+    assert found is not None
+    table = arena.tables[-1]
+    tp = TablePlayer(RingCallBot(), found["tableId"])
+    body = tp.decide(found)  # the agent starts the hand ...
+    assert tp.started and tp.stats.agent_decisions == 1
+    table.apply(table.hero, Action.call(), timeout=True)  # ... but the arena times us out instead
+    table.advance()
+    _, pend = arena.handle("GET", "/api/arena/texas/pending-actions", {"x-arena-api-key": KEY}, None)
+    if pend["tables"]:
+        tp.decide(pend["tables"][0])
+        assert tp.agent_off and tp.stats.fallback_decisions == 1
+
+
+def test_client_against_the_mock_server(tmp_path):
+    arena = MockArena(_opponents, seed=4, bankroll=1000)
+    server, url = serve(arena)
+    log = tmp_path / "devfun.jsonl"
+    try:
+        c = Client(KEY, arena.competition, EquityBot, base_url=url, log_path=str(log), poll_seconds=0.0,
+                   max_hands=25, allow_rebuy=True, seed=1, out=lambda m: None)
+        reason = c.run()
+    finally:
+        server.shutdown()
+    assert "hands played" in reason
+    assert arena.hands >= 25
+    assert c.stats.fallback_decisions == 0, c.stats.reasons
+    assert c.stats.rejected == 0
+    text = log.read_text()
+    assert text and KEY not in text
+
+
+def test_client_stops_when_busted_without_rebuy_permission():
+    arena = MockArena(lambda s: RingCallBot(), seed=4, bankroll=1000)
+    arena.bankroll = 0
+    arena.joined = True
+    server, url = serve(arena)
+    try:
+        c = Client(KEY, arena.competition, EquityBot, base_url=url, poll_seconds=0.0, seed=1, out=lambda m: None)
+        reason = c.run()
+    finally:
+        server.shutdown()
+    assert "rebuy" in reason and arena.rebuys == 0
+
+
+def test_bad_key_stops_the_client():
+    arena = MockArena(lambda s: RingCallBot())
+    server, url = serve(arena)
+    try:
+        reason = Client("wrong", arena.competition, EquityBot, base_url=url, poll_seconds=0.0,
+                        out=lambda m: None).run()
+    finally:
+        server.shutdown()
+    assert "401" in reason

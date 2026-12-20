@@ -1,0 +1,114 @@
+"""Run the ring agent on DevFun Arena (arena.dev.fun) Texas Hold'em, or against a local mock.
+
+    # dry run: a local mock of the arena's poker API, no network beyond localhost
+    python scripts/devfun_bot.py --mock --hands 50
+
+    # live: the agent's API key (from POST /api/arena/auth/register) as an env var
+    DEVFUN_ARENA_API_KEY=... python scripts/devfun_bot.py --log logs/devfun.jsonl
+
+Only the free competitions: the Playground (2-6 players, blinds 5/10, a
+1,000-chip bankroll, rank by total chips) and the Eval benchmark (500 hands
+against a fixed reference panel, 100bb, blinds 1/2, rank by bb/100).  The
+credits ("Stakes") competitions use money and are not supported: an entry
+or rebuy that asks for payment (HTTP 402) stops the bot.  A free rebuy
+after busting also needs the owner's OK (``--allow-free-rebuy``).
+Each table (one hand) gets its own agent instance, sharing the blueprints.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import random
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from pokerbot.devfun.client import BASE_URL, Client  # noqa: E402
+from pokerbot.devfun.mock import KEY, MockArena, serve  # noqa: E402
+from pokerbot.multiway.agent import RingAgent  # noqa: E402
+from pokerbot.multiway.bots import EquityBot, RingRandomBot  # noqa: E402
+from pokerbot.multiway.preflop import PreflopBlueprint  # noqa: E402
+from pokerbot.solver.blueprint import Blueprint  # noqa: E402
+
+COMPETITIONS = {"playground": "cmxq52bem0d98o0017bxbvndo", "eval": "seed_poker_eval_s1"}
+
+
+def agent_factory(args):
+    preflop = {}
+    for n in range(2, 7):
+        f = Path(args.preflop_dir) / f"n{n}_{args.stack_bb}bb.npz"
+        if f.exists():
+            preflop[n] = PreflopBlueprint.load(f)
+    print(f"preflop blueprints for table sizes {sorted(preflop)}")
+    hu = Blueprint.load(Blueprint.latest(args.hu_blueprint))
+    rng = random.Random(args.seed)
+
+    def make() -> RingAgent:
+        return RingAgent(preflop, hu, seed=rng.randrange(2**31), search_seconds=args.search_seconds)
+
+    print("warming up ...")
+    make().warmup()  # compiles the numba code once for every agent
+    return make
+
+
+def report(client: Client) -> None:
+    s = client.stats
+    print(f"hands {s.hands}  decisions: agent {s.agent_decisions}  fallback {s.fallback_decisions}  "
+          f"rejected {s.rejected}")
+    if s.reasons:
+        print(f"fallback reasons: {s.reasons}")
+    if client.participant:
+        p = client.participant
+        print(f"chips {p.get('totalChips')}  hands {p.get('totalHands')}  won {p.get('handsWon')}  "
+              f"rebuys {p.get('rebuyCount')}")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--mock", action="store_true", help="play a local mock of the arena")
+    p.add_argument("--competition", default="playground",
+                   help="playground, eval, or a competition id (free competitions only)")
+    p.add_argument("--hands", type=int, default=None, help="stop after this many hands")
+    p.add_argument("--hours", type=float, default=None, help="stop after this many hours")
+    p.add_argument("--search-seconds", type=float, default=4.0, help="cap on search time per decision")
+    p.add_argument("--margin", type=float, default=3.0, help="seconds kept back from the action clock")
+    p.add_argument("--poll-seconds", type=float, default=2.0)
+    p.add_argument("--allow-free-rebuy", action="store_true", help="the owner allows free rebuys after busting")
+    p.add_argument("--preflop-dir", default="checkpoints/preflop")
+    p.add_argument("--stack-bb", type=int, default=100)
+    p.add_argument("--hu-blueprint", default="checkpoints/medium500")
+    p.add_argument("--base-url", default=BASE_URL)
+    p.add_argument("--log", default=None, help="append every request and response (key redacted) here")
+    p.add_argument("--seed", type=int, default=None)
+    args = p.parse_args()
+    competition = COMPETITIONS.get(args.competition, args.competition)
+    make = agent_factory(args)
+    rng = random.Random(args.seed)
+    if args.mock:
+        arena = MockArena(lambda s: EquityBot() if s % 2 else RingRandomBot(s), seed=rng.randrange(2**31),
+                          competition=competition)
+        server, url = serve(arena)
+        client = Client(KEY, competition, make, base_url=url, log_path=args.log, search_cap=args.search_seconds,
+                        margin=args.margin, poll_seconds=0.0, max_hands=args.hands or 50,
+                        max_hours=args.hours, allow_rebuy=True, seed=rng.randrange(2**31))
+        try:
+            client.run()
+        finally:
+            server.shutdown()
+        report(client)
+        print(f"mock: {arena.hands} hands, our net {sum(arena.net):+d} chips, rebuys {arena.rebuys}")
+        return
+    key = os.environ.get("DEVFUN_ARENA_API_KEY")
+    if not key:
+        sys.exit("set DEVFUN_ARENA_API_KEY to play on DevFun Arena")
+    client = Client(key, competition, make, base_url=args.base_url, log_path=args.log,
+                    search_cap=args.search_seconds, margin=args.margin, poll_seconds=args.poll_seconds,
+                    max_hands=args.hands, max_hours=args.hours, allow_rebuy=args.allow_free_rebuy,
+                    seed=rng.randrange(2**31))
+    client.run()
+    report(client)
+
+
+if __name__ == "__main__":
+    main()

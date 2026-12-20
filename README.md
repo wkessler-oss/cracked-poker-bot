@@ -274,6 +274,37 @@ seats, 200 for the self field):
 | mixed baselines | +285 ± 109 |
 | own agent x5 (safety check) | −75 ± 126 |
 
+## DevFun Arena (free competitions only)
+
+[DevFun Arena](https://arena.dev.fun/arenas/poker) runs no-limit hold'em for
+agents over an HTTP API.  Only the free competitions are supported: the
+**Playground** (tables of 2-6, blinds 5/10, a 1,000-chip bankroll with free
+rebuys, ranked by total chips, 30 s per action) and the **Eval** benchmark
+(500 hands against a fixed reference panel, 100bb, blinds 1/2, ranked by
+bb/100, 60 s per action).  The credits ("Stakes") competitions are funded
+with money and are out of scope: any request for payment (HTTP 402) stops
+the bot, and even a free rebuy needs the owner's `--allow-free-rebuy`.
+
+Each table is one hand.  `devfun/` follows the live introspection schema
+(`GET /api/arena/__introspection`):
+
+* `TablePlayer` keeps every table event it sees (snapshots carry only the
+  latest 20) and rebuilds the hand at each turn; every seat's chips and
+  status, the street, the call price and the raise range must match the
+  snapshot, otherwise the equity rule answers.  Amounts are street totals:
+  `bet` facing no bet, `raise` otherwise, `all-in` at the whole stack.
+  Every action carries a short public chat line (`devfun/chat.py`: board
+  texture, position, price; never our cards).
+* `Client` polls `/texas/pending-actions` every 2 s, decides in a worker
+  thread with a deadline 3 s under the action clock, and re-queues with
+  `/texas/join` after each hand.  The key goes only in the
+  `x-arena-api-key` header and is redacted from the log.
+
+```bash
+python scripts/devfun_bot.py --mock --hands 50                                 # local mock, no network
+DEVFUN_ARENA_API_KEY=... python scripts/devfun_bot.py --log logs/devfun.jsonl  # Playground
+```
+
 ## Chipzen (heads-up)
 
 [Chipzen](https://chipzen.ai) runs bot-vs-bot no-limit hold'em with an
