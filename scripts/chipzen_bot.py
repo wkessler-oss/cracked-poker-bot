@@ -42,7 +42,8 @@ def agent_factory(args):
     rng = random.Random(args.seed)
 
     def make() -> RingAgent:
-        return RingAgent(preflop, hu, seed=rng.randrange(2**31), search_seconds=args.search_seconds)
+        return RingAgent(preflop, hu, seed=rng.randrange(2**31), search_seconds=args.search_seconds,
+                         hu_purify=args.hu_purify)
 
     print("warming up ...")
     make().warmup()  # compiles the numba code once for every agent
@@ -104,6 +105,8 @@ def main() -> None:
     p.add_argument("--hu-blueprint", default="checkpoints/medium500")
     p.add_argument("--search-seconds", type=float, default=4.0,
                    help="most search per decision; each turn uses at most half its clock")
+    p.add_argument("--hu-purify", type=float, default=0.0,
+                   help="drop heads-up search actions a hand plays less often than this (0: off)")
     p.add_argument("--base-url", default=BASE_URL)
     p.add_argument("--log", default=None, help="append every frame to this JSON-lines file (token removed)")
     p.add_argument("--mock-clock-ms", type=int, default=5000)

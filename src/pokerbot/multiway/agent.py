@@ -98,13 +98,25 @@ class _HeadsUp:
         return Action.raise_to(min(max(total, b[0]), b[1]))
 
 
+def purify(strategy: np.ndarray, threshold: float) -> np.ndarray:
+    """Per row (hand): zero the actions below ``threshold`` and renormalise; a row
+    with nothing left keeps its largest action."""
+    kept = np.where(strategy >= threshold, strategy, 0.0)
+    empty = kept.sum(axis=1) <= 0
+    if empty.any():
+        top = strategy[empty].argmax(axis=1)
+        kept[empty] = 0.0
+        kept[np.flatnonzero(empty), top] = 1.0
+    return kept / kept.sum(axis=1, keepdims=True)
+
+
 class RingAgent(TableAgent):
     def __init__(self, preflop: dict[int, PreflopBlueprint], hu_blueprint, seed: int = 0, *,
                  search_seconds: float | None = 5.0, search_iters: int = 100_000, k_cont: int = 4,
                  runouts: int = 1, equity_samples: int = 300, time_margin: float | None = None,
                  multiway_reads: bool = False, overbet_reads: bool = False, pf_safe: bool = False,
                  pf_purify: bool = False, pf_rank: bool = False, pf_deep_cap: bool = False,
-                 models=None,
+                 hu_purify: float = 0.0, models=None,
                  name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
@@ -117,6 +129,10 @@ class RingAgent(TableAgent):
         self.pf_purify = pf_purify or pf_safe  # see PF_* above
         self.pf_rank = pf_rank or pf_safe
         self.pf_deep_cap = pf_deep_cap or pf_safe
+        # Heads-up search: actions a hand plays less often than this are dropped and the
+        # rest renormalised before sampling (0: off).  A short search leaves small,
+        # noisy probabilities on every action, including all-ins of 20x the pot.
+        self.hu_purify = hu_purify
         # Opponent models (opponents/model.py PreflopModel) mixed into the preflop belief
         # updates; players are known by name through ``seat_names`` (set before new_hand).
         self.models = models
@@ -441,11 +457,14 @@ class RingAgent(TableAgent):
                 return None
         sub, node = self.sub, self.sub_node
         t = sub.tree
-        probs = sub.strategy(node)[hole_index(*hole)]
+        strat = sub.strategy(node)
+        if self.hu_purify > 0:
+            strat = purify(strat, self.hu_purify)
+        probs = strat[hole_index(*hole)]
         e = self.rng.choices(range(len(probs)), weights=probs)[0]
         amt = int(t.edge_amount[t.child_start[node] + e])
         ha = Action.fold() if amt < 0 else Action.call() if amt == 0 else Action.raise_to(amt)
-        self.beliefs[self.seat] *= sub.strategy(node)[:, e]
+        self.beliefs[self.seat] *= strat[:, e]
         self.sub_node = int(t.child[t.child_start[node] + e])
         action = self._hu_to_real(ha)
         self.hu.state.apply(ha)

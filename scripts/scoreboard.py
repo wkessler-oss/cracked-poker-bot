@@ -3,6 +3,7 @@
     python scripts/scoreboard.py --deals 200                      # every field
     python scripts/scoreboard.py --fields templates,self --deals 300
     python scripts/scoreboard.py --fields templates --option multiway_reads   # paired A/B
+    python scripts/scoreboard.py --opponents 1 --fields templates,self --option hu_purify=0.1  # heads-up
 
 Fields (5 opponents; the agent plays every seat of every deal, see arena.py):
 
@@ -44,16 +45,16 @@ from pokerbot.solver.blueprint import Blueprint  # noqa: E402
 BASELINES = ("equity", "shove", "mixed")
 
 
-def make_field(name: str, seed: int, pf=None, hu=None, search: float = 0.3):
-    """(agents, pick) for a field name; bots are seeded from ``seed``."""
+def make_field(name: str, seed: int, pf=None, hu=None, search: float = 0.3, n: int = 5):
+    """(agents, pick) for a field name with ``n`` opponents; bots are seeded from ``seed``."""
     rng = random.Random(f"field-{name}-{seed}")
     s = lambda: rng.randrange(2**31)
     if name in TEMPLATES:
-        return template_field([name] * 5, seed=s()), None
+        return template_field([name] * n, seed=s()), None
     if name == "templates":
-        return template_field(list(TEMPLATES), seed=s()), 5
+        return template_field(list(TEMPLATES), seed=s()), n
     if name == "self":
-        return [RingAgent(pf, hu, seed=s(), search_seconds=search) for _ in range(5)], None
+        return [RingAgent(pf, hu, seed=s(), search_seconds=search) for _ in range(n)], None
     if name == "equity":
         agents = [EquityBot(s()) for _ in range(5)]
     elif name == "shove":
@@ -62,9 +63,15 @@ def make_field(name: str, seed: int, pf=None, hu=None, search: float = 0.3):
         agents = [EquityBot(s()), RingCallBot(), RingRandomBot(s()), RingRaiseBot(0.7), EquityBot(s())]
     else:
         raise ValueError(f"unknown field {name!r}")
+    if n < len(agents):  # fewer opponents: draw them per deal from the field
+        return _named(agents), n
+    return _named(agents), None
+
+
+def _named(agents):
     for i, a in enumerate(agents):  # distinct names, so opponent models keep them apart
         a.name = f"{type(a).__name__}{i}"
-    return agents, None
+    return agents
 
 
 def bb100(per_deal, bb: int = 20) -> np.ndarray:
@@ -85,25 +92,28 @@ def main():
     p.add_argument("--search-seconds", type=float, default=0.3)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--stack-bb", type=int, default=100, help="starting stacks in big blinds")
+    p.add_argument("--opponents", type=int, default=5, help="opponents per hand (1: heads-up)")
     args = p.parse_args()
     hu = Blueprint.load(Blueprint.latest("checkpoints/medium500"))
     pf = {n: PreflopBlueprint.load(f"checkpoints/preflop/n{n}_100bb.npz") for n in range(2, 7)}
     arms = (False, True) if args.option else (None,)
-    print(f"{args.deals} deals x 6 seats per field, {args.stack_bb}bb, search {args.search_seconds}s"
-          + (f", A/B on {args.option}" if args.option else ""), flush=True)
+    option, on_value = (args.option or "").partition("=")[::2]
+    on_value = float(on_value) if on_value else True  # e.g. --option hu_purify=0.1
+    print(f"{args.deals} deals x {args.opponents + 1} seats per field, {args.stack_bb}bb, "
+          f"search {args.search_seconds}s" + (f", A/B on {args.option}" if args.option else ""), flush=True)
     for name in args.fields.split(","):
         t0 = time.time()
         res = {}
         for on in arms:
-            kw = {} if on is None or args.option == "models" else {args.option: on}
+            kw = {} if not on or option == "models" else {option: on_value}
             agent = RingAgent(pf, hu, seed=1, search_seconds=args.search_seconds, name="hero", **kw)
             agent.warmup()
             observer = None
-            if args.option == "models" and on:
+            if option == "models" and on:
                 store = OpponentStore(exclude={"hero"})
                 agent.models = PreflopModel(store)
                 observer = StoreFeeder(store)
-            agents, pick = make_field(name, args.seed, pf, hu, args.search_seconds)
+            agents, pick = make_field(name, args.seed, pf, hu, args.search_seconds, args.opponents)
             res[on] = bb100(ring_match(agent, agents, args.deals, seed=args.seed, pick=pick,
                                           stack_bb=args.stack_bb, observer=observer).per_deal)
         line = "  ".join(f"{'' if on is None else ('on ' if on else 'off')}{x.mean():+8.1f} ± {ci95(x):6.1f}"

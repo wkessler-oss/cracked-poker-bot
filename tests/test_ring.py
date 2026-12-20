@@ -196,3 +196,15 @@ def test_pf_purify_alone_only_drops_rare_actions(preflop3):
             raw = preflop3.strategy(node, preflop_class(*hole))
             kept = np.where(raw >= PF_PURIFY, raw, 0.0)
             np.testing.assert_allclose(agent._pf_probs(node, hole), kept / kept.sum())
+
+
+def test_purify_drops_rare_actions_per_hand():
+    import numpy as np
+
+    from pokerbot.multiway.agent import purify
+
+    s = np.array([[0.018, 0.783, 0.151, 0.048], [0.05, 0.05, 0.05, 0.05], [0.0, 0.0, 0.0, 0.0]])
+    p = purify(s, 0.1)
+    assert np.allclose(p[0], [0, 0.783 / 0.934, 0.151 / 0.934, 0])  # the 4.8% all-in is gone
+    assert np.allclose(p[1], [1, 0, 0, 0]) and np.allclose(p[2], [1, 0, 0, 0])  # nothing kept: the top action
+    assert np.allclose(p.sum(axis=1), 1)
