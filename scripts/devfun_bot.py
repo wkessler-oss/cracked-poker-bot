@@ -36,7 +36,7 @@ COMPETITIONS = {"playground": "cmxq52bem0d98o0017bxbvndo", "eval": "seed_poker_e
 
 
 DONE_CODE = 3  # exit code after a requested leave (supervise.py --done-code 3: no restart)
-READ_OPTIONS = ("pf_defend", "station_tilt", "aggro_damp")  # RingAgent options that need opponent reads
+READ_OPTIONS = ("pf_defend", "station_tilt", "aggro_damp", "pf_hyper3", "pf_hyper_call", "eq_commit")  # RingAgent options that need opponent reads
 
 
 def agent_options(specs) -> dict:

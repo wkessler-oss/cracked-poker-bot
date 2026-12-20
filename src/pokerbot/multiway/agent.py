@@ -148,7 +148,8 @@ class RingAgent(TableAgent):
                  pf_no_limp: bool = False, station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
                  station_hands: int = STATION_HANDS, pf_defend: float = 0.0, pf_light3: float = 0.0,
                  pf_flat3: float = 0.0, aggro_damp: float = 0.0, eq_escalate: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
-                 eq_thin: float = 0.0, eq_commit: float = 0.0, name: str = "ring-agent"):
+                 eq_thin: float = 0.0, eq_commit: float = 0.0, pf_hyper3: float = 0.0,
+                 pf_hyper_call: float = 0.0, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
         self.rng = random.Random(seed)
@@ -177,6 +178,11 @@ class RingAgent(TableAgent):
         # First in, the strongest hands holding this share of the fold mass open
         # (the smallest size) instead of folding (0: off).
         self.pf_open = pf_open
+        # Facing one raise, no callers, from a player the store has down as hyper
+        # (HYPER_PFR / HYPER_HANDS): the strongest hands holding pf_hyper3 of our calls
+        # re-raise (the smallest size) instead, and those holding pf_hyper_call of our
+        # folds call instead (0: off).  Hypers open over half their hands.
+        self.pf_hyper3, self.pf_hyper_call = pf_hyper3, pf_hyper_call
         self.pf_shifts = 0
         # Equity rule (pots of 3+ players): bet size as a pot fraction, and how much
         # lower the equity needed to bet or raise for value is (0: as tuned).
@@ -526,6 +532,8 @@ class RingAgent(TableAgent):
         target) for the first preflop shift that applies here, else None:
 
         pf_defend   a maniac re-raised (two or more raises): fold -> call
+        pf_hyper3   one raise, from a hyper, no callers yet: call -> the smallest re-raise
+        pf_hyper_call  the same spot: fold -> call
         pf_flat3    one raise and no callers yet: call -> the smallest re-raise
         pf_light3   one raise and no callers yet: fold -> the smallest re-raise
         pf_open     first in (only folds before us): fold -> the smallest open
@@ -549,6 +557,10 @@ class RingAgent(TableAgent):
         if self.pf_defend > 0 and len(raisers) >= 2 and 0 in amts and self.is_maniac(raisers[-1]):
             target, frac = amts.index(0), self.pf_defend
             self.pf_defends += 1
+        elif self.pf_hyper3 > 0 and lone and 0 in amts and self.is_hyper(raisers[0]):
+            target, frac, src = smallest, self.pf_hyper3, amts.index(0)
+        elif self.pf_hyper_call > 0 and lone and 0 in amts and self.is_hyper(raisers[0]):
+            target, frac = amts.index(0), self.pf_hyper_call
         elif self.pf_flat3 > 0 and lone and 0 in amts:
             target, frac, src = smallest, self.pf_flat3, amts.index(0)
         elif self.pf_light3 > 0 and lone:
@@ -586,7 +598,8 @@ class RingAgent(TableAgent):
             probs = probs.copy()
             probs[opener] += probs[call]
             probs[call] = 0.0
-        shifting = self.pf_defend > 0 or self.pf_flat3 > 0 or self.pf_light3 > 0 or self.pf_open > 0
+        shifting = self.pf_defend > 0 or self.pf_flat3 > 0 or self.pf_light3 > 0 or self.pf_open > 0 \
+            or self.pf_hyper3 > 0 or self.pf_hyper_call > 0
         shift = self._shift_columns(node) if shifting and limp_to is None else None
         if shift is not None:
             src, target, share = shift

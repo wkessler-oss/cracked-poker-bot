@@ -466,3 +466,22 @@ def test_commit_guard_folds_two_pair_to_a_deep_flop_5bet(commit, flop):
         a = agent._equity_act(masked_view(s, 2))
         assert repr(a)[0] == want
         assert agent.commit_checks == (1 if commit else 0)
+
+
+@pytest.mark.parametrize("opener, reraises", [("hyper", True), ("reg", False)])
+def test_flat_calls_become_three_bets_only_against_hypers(preflop3, small_blueprint, opener, reraises):
+    agent = _Limper({3: preflop3}, small_blueprint, seed=1, search_seconds=None, search_iters=5,
+                    equity_samples=20, pf_hyper3=1.0)  # _Limper always calls when it can
+    agent.reads = _PfrStore()
+    rng = random.Random(4)
+    cards = rng.sample(range(52), 11)
+    hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
+    s = TableState.new_hand(TableConfig(), [2000] * 3, 0, hole, tuple(cards[6:]))
+    opener_seat = s.to_act
+    s.apply(Action.raise_to(50))  # the button opens
+    hero = s.to_act
+    agent.seat_names = [opener if i == opener_seat else None for i in range(3)]
+    agent.new_hand(hero, 3, 0)
+    a = agent.act(masked_view(s, hero))
+    assert (a.kind == Action.raise_to(1).kind) == reraises
+    assert not agent.pf_lost
