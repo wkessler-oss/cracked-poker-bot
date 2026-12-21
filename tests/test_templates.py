@@ -69,3 +69,47 @@ def test_with_params_and_pool_field():
     pool = [TemplateBot(n, seed=i) for i, n in enumerate(TEMPLATE_NAMES)] + [TemplateBot("llmish", seed=9)]
     r = ring_match(EquityBot(1), pool, deals=4, seed=3, pick=5)
     assert len(r.per_deal) == 4
+
+
+PREFLOP_FIELDS = ("vpip", "pfr", "limp", "open_bb", "three_bet", "four_bet")
+
+
+def test_fitted_devfun_templates_change_only_postflop_play():
+    from pokerbot.multiway.templates import DEVFUN, DEVFUN_FIT
+
+    for name, style in DEVFUN_FIT.items():
+        old = DEVFUN[name.replace("dfx_", "df_")]
+        assert all(getattr(style, f) == getattr(old, f) for f in PREFLOP_FIELDS if name != "dfx_hyper")
+        assert style.call_base > old.call_base or name == "dfx_fish"  # they give up more (fish less so)
+
+
+def _facing_flop_bet(hole, board):
+    from pokerbot.cards import cards_from_str
+    from pokerbot.game import Action
+    from pokerbot.multiway.table import TableConfig, TableState
+
+    rest = [c for c in range(52) if c not in cards_from_str(hole + board)]
+    s = TableState.new_hand(TableConfig(), [10000] * 2, 0, [tuple(cards_from_str(hole)), tuple(rest[:2])],
+                            tuple(cards_from_str(board)) + tuple(rest[2:4]))
+    s.apply(Action.call())  # the button limps, the big blind checks
+    s.apply(Action.call())
+    s.apply(Action.raise_to(20))  # the big blind bets half the pot on the flop
+    return s
+
+
+def test_fitted_tag_folds_a_middle_pair_the_old_tag_calls():
+    from pokerbot.multiway.arena import masked_view
+
+    s = _facing_flop_bet("8s9c", "9dKh3c")  # second pair, no draw
+    calls = {}
+    for name in ("df_tag", "dfx_tag"):
+        bot = TemplateBot(name, seed=1)
+        bot.new_hand(s.to_act, 2, 0)
+        calls[name] = bot.act(masked_view(s, s.to_act)).kind.name
+    assert calls == {"df_tag": "CALL", "dfx_tag": "FOLD"}
+
+
+def test_street_tax_is_off_by_default():
+    from pokerbot.multiway.templates import Style
+
+    assert Style().street_tax == 0.0

@@ -18,7 +18,8 @@ Decisions:
   runouts, ``strength.py``), raised by ``multiway_tax`` per extra opponent:
   checked to, bet at ``value`` or bluff with probability ``bluff``; facing
   a bet of f pot, raise at ``raise_at``, call at ``call_base + call_slope *
-  f``, bluff-raise with ``bluff_raise``, else fold.
+  f`` (+ ``street_tax`` per street after the flop), bluff-raise with
+  ``bluff_raise``, else fold.
 * Sizes: a pot fraction drawn from ``sizes`` (``shove`` chance of all-in
   instead).  ``noise`` is the share of decisions taken at random.
 
@@ -53,6 +54,7 @@ class Style:
     call_slope: float = 0.10
     bluff_raise: float = 0.03
     multiway_tax: float = 0.04
+    street_tax: float = 0.0  # added to the call threshold per street after the flop
     sizes: tuple = (0.66,)
     shove: float = 0.0
     noise: float = 0.0
@@ -82,7 +84,7 @@ TEMPLATES = {
 
 class TemplateBot(TableAgent):
     def __init__(self, style: Style | str, seed: int = 0, name: str | None = None):
-        self.style = ({**TEMPLATES, **LIVE, **DEVFUN}[style]) if isinstance(style, str) else style
+        self.style = ({**TEMPLATES, **LIVE, **DEVFUN, **DEVFUN_FIT}[style]) if isinstance(style, str) else style
         self.name = name or (style if isinstance(style, str) else "template")
         self.rng = random.Random(seed)
 
@@ -163,7 +165,7 @@ class TemplateBot(TableAgent):
         f = to_call / max(view.pot, 1)
         if e >= need(st.raise_at) or self.rng.random() < st.bluff_raise:
             return self._size(view)
-        if e >= need(st.call_base + st.call_slope * min(f, 3.0)):
+        if e >= need(st.call_base + st.call_slope * min(f, 3.0) + st.street_tax * (view.street - 1)):
             return Action.call()
         return self._fold(view)
 
@@ -211,6 +213,26 @@ DEVFUN = {
     "df_fish": Style(vpip=0.7, pfr=0.7, three_bet=0.05, call_raise=0.45, four_bet=0.03, call_3bet=0.25,
                      value=0.35, bluff=0.6, raise_at=0.65, call_base=0.4, call_slope=0.05, bluff_raise=0.2,
                      multiway_tax=0.0, sizes=(0.75, 1.0)),
+}
+
+
+# The same five, refitted on 2026-12-21 so they give up before showdown as often as
+# the live field does.  The arena's WTSD (showdowns per flop seen; our own 12%
+# matches it) is 16% for its tight-aggressives, 15% loose, 13% maniacs, 22% fish and
+# 14% hypers; the DEVFUN templates above reach 35-51%, so they call down far more
+# than live players and every post-flop A/B against them under-rates bets and
+# bluffs.  Calling thresholds (and the maniacs' and hypers' raising) are raised
+# until WTSD matches; preflop play is unchanged.  Fitted WTSD (two 3,000-hand
+# runs): tag 0.16-0.17, lag 0.12-0.14, maniac 0.28-0.33, hyper 0.28-0.31 (both
+# still re-raise into all-in showdowns more than live), fish ~0.2.  The arena's AF
+# counts preflop calls, which these keep, so it stays below live (1.3 vs 2.3 for tags).
+DEVFUN_FIT = {
+    "dfx_tag": replace(DEVFUN["df_tag"], call_base=0.79),
+    "dfx_lag": replace(DEVFUN["df_lag"], call_base=0.72),
+    "dfx_maniac": replace(DEVFUN["df_maniac"], call_base=0.97, raise_at=0.95, bluff_raise=0.07),
+    "dfx_hyper": replace(DEVFUN["df_hyper"], call_base=0.97, raise_at=0.67, bluff_raise=0.1,
+                         call_raise=0.1, call_3bet=0.1),
+    "dfx_fish": replace(DEVFUN["df_fish"], call_base=0.47),
 }
 
 
