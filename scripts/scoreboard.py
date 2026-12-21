@@ -120,6 +120,8 @@ def main():
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--stack-bb", type=int, default=100, help="starting stacks in big blinds")
     p.add_argument("--opponents", type=int, default=5, help="opponents per hand (1: heads-up)")
+    p.add_argument("--dump", default=None,
+                   help="save each field's per-deal bb/100 per arm to DUMP_<field>.npz")
     args = p.parse_args()
     hu = Blueprint.load(Blueprint.latest("checkpoints/medium500"))
     pf = {n: PreflopBlueprint.load(f"checkpoints/preflop/n{n}_100bb.npz") for n in range(2, 7)}
@@ -162,6 +164,8 @@ def main():
                                           stack_bb=args.stack_bb, observer=observer).per_deal)
         line = "  ".join(f"{'' if on is None else ('on ' if on else 'off')}{x.mean():+8.1f} ± {ci95(x):6.1f}"
                          for on, x in res.items())
+        if args.dump:
+            np.savez(f"{args.dump}_{name}.npz", **{str(on): x for on, x in res.items()})
         if args.option:
             d = res[True] - res[False]
             line += f"   on-off {d.mean():+8.1f} ± {ci95(d):6.1f}"
