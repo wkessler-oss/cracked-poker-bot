@@ -1,5 +1,6 @@
 import json
 import random
+import sys
 
 import pytest
 
@@ -268,3 +269,58 @@ def test_leave_request_finishes_the_table_and_stops(tmp_path, after_hands):
     first_leave = paths.index("/api/arena/texas/leave")
     assert "/api/arena/texas/join" not in paths[first_leave:]  # never re-joined after leaving
     assert (arena.hands == 0) == (after_hands == 0)
+
+
+def test_sleep_pauses_joining_until_wake():
+    """The power hook: on_sleep leaves the lobby and stops re-joining; on_wake rejoins."""
+    arena = MockArena(_opponents, seed=4, bankroll=1000)
+    server, url = serve(arena)
+    events = {}
+
+    def sleep(_):  # the poll pause: the machine "sleeps" after 2 hands, "wakes" 5 polls later
+        polls = events.setdefault("polls", 0)
+        if arena.hands >= 2 and "slept" not in events:
+            c.on_sleep()
+            events["slept"] = len(arena.requests)
+        elif "slept" in events and "woke" not in events:
+            events["polls"] = polls + 1
+            if events["polls"] == 5:
+                c.on_wake()
+                events["woke"] = len(arena.requests)
+
+    try:
+        c = Client(KEY, arena.competition, EquityBot, base_url=url, poll_seconds=0.0, allow_rebuy=True,
+                   max_hands=6, seed=1, sleep=sleep, out=lambda m: None)
+        c.run()
+    finally:
+        server.shutdown()
+    paths = [p for _, p in arena.requests]
+    asleep = paths[events["slept"]:events["woke"]]
+    assert arena.leaves == 1 and paths[events["slept"] - 1] == "/api/arena/texas/leave"
+    assert asleep and "/api/arena/texas/join" not in asleep  # no joining while asleep
+    assert "/api/arena/texas/join" in paths[events["woke"]:] and arena.hands >= 6  # back after waking
+
+
+def test_power_handler_acknowledges_sleep_even_when_the_hook_fails():
+    from pokerbot.devfun.power import CAN_SYSTEM_SLEEP, SYSTEM_HAS_POWERED_ON, SYSTEM_WILL_SLEEP, PowerHandler
+
+    calls = []
+
+    def boom():
+        calls.append("sleep")
+        raise RuntimeError("network down")
+
+    h = PowerHandler(boom, lambda: calls.append("wake"), allow=lambda arg: calls.append(("allow", arg)),
+                     log=lambda m: calls.append("log"))
+    h(CAN_SYSTEM_SLEEP, 7)
+    h(SYSTEM_WILL_SLEEP, 8)
+    h(SYSTEM_HAS_POWERED_ON, None)
+    assert calls == [("allow", 7), "sleep", "log", ("allow", 8), "wake"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="IOKit power notifications are macOS only")
+def test_power_watcher_registers_with_iokit():
+    from pokerbot.devfun.power import PowerWatcher
+
+    w = PowerWatcher(lambda: None, lambda: None, log=lambda m: None)
+    assert w.start() and w.ok

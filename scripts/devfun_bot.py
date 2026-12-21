@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from pokerbot.devfun.power import PowerWatcher  # noqa: E402
 from pokerbot.devfun.client import BASE_URL, LEFT, Client  # noqa: E402
 from pokerbot.devfun.mock import KEY, MockArena, serve  # noqa: E402
 from pokerbot.multiway.agent import RingAgent  # noqa: E402
@@ -103,6 +104,9 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--leave-file", default="logs/devfun_leave.request",
                    help="create this file to leave the lobby, finish any table and exit with code 3")
+    p.add_argument("--sleep-hook", action="store_true",
+                   help="macOS: leave the lobby before the machine sleeps and rejoin when it wakes "
+                        "(else the arena re-queues us and folds every hand by timeout while asleep)")
     p.add_argument("--agent-option", action="append", default=[],
                    help="a RingAgent option, name[=value] (repeatable), e.g. pf_defend=0.3; "
                         "options that need opponent reads use the arena's public agent stats")
@@ -143,6 +147,9 @@ def main() -> None:
     client.leave_file = args.leave_file
     if os.path.exists(args.leave_file):  # a request left over from an earlier run
         os.remove(args.leave_file)
+    if args.sleep_hook:
+        watcher = PowerWatcher(client.on_sleep, client.on_wake)
+        print("sleep hook: " + ("on" if watcher.start() else "unavailable"), flush=True)
     client.run()
     report(client)
     if client.stop_reason == LEFT:

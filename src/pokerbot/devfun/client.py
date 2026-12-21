@@ -20,6 +20,7 @@ import concurrent.futures as cf
 import json
 import os
 import random
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -74,6 +75,10 @@ class Client:
         # stops with LEFT once pending-actions says runner.canStopSafely.
         self.leave_file: str | None = None
         self.leaving = False
+        # Paused while the machine sleeps (devfun.power): out of the lobby, not joining,
+        # until on_wake.  The lock keeps a join from crossing the sleep-time leave.
+        self.paused = False
+        self.lobby_lock = threading.Lock()
 
     # ------------------------------------------------------------ plumbing
     def log(self, kind: str, data) -> None:
@@ -134,6 +139,8 @@ class Client:
             if not tables and not data.get("activeTables") and (data.get("runner") or {}).get("canStopSafely"):
                 raise Stop(LEFT)
             return
+        if self.paused:
+            return
         if tables or data.get("activeTables") or data.get("lobby"):
             return
         if self.max_hands is not None and self.stats.hands >= self.max_hands:
@@ -141,7 +148,9 @@ class Client:
         p = data.get("participant")
         if p and p.get("chipState") == "busted":
             self.rebuy()
-        self.join()
+        with self.lobby_lock:
+            if not self.paused:
+                self.join()
 
     def tick_benchmark(self) -> None:
         st, data, hdr = self.api("GET", "/api/arena/texas/benchmark/status" + self.query)
@@ -234,6 +243,21 @@ class Client:
             self.out("left the lobby: finishing any table in play, then stopping")
         else:
             self._ok(st, data, hdr, "leave")
+
+    def on_sleep(self) -> None:
+        """The machine is about to sleep: leave the lobby (opting out of auto-requeue) and
+        stop joining until ``on_wake``.  A table in play is played out by timeout."""
+        with self.lobby_lock:
+            self.paused = True
+            st, data, _ = self.api("POST", "/api/arena/texas/leave", {"competitionId": self.competition})
+        self.log("sleep_leave", {"status": st, "body": data})
+        self.out(f"machine going to sleep: left the lobby ({st})")
+
+    def on_wake(self) -> None:
+        """Awake again: the next tick rejoins."""
+        self.paused = False
+        self.log("wake", {})
+        self.out("machine awake: rejoining")
 
     def rebuy(self) -> None:
         if not self.allow_rebuy:

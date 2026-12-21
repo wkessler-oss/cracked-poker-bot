@@ -313,6 +313,11 @@ out of auto-requeue; the next `/texas/join` opts back in.
 * With the bot running: `touch logs/devfun_leave.request`.  The bot leaves,
   finishes any table in play and exits with code 3, which
   `supervise.py --done-code 3` takes as finished (no restart).
+* When the Mac sleeps (a closed lid; `caffeinate` does not stop that): run the
+  bot with `--sleep-hook`.  It registers for macOS power notifications
+  (`devfun/power.py`, IOKit through ctypes), leaves the lobby before sleep
+  (macOS waits for it) and rejoins on wake.  Without it, one night asleep
+  folded 259 hands by timeout.
 * With the bot already stopped: `DEVFUN_ARENA_API_KEY=... python
   scripts/devfun_leave.py` leaves and waits until `runner.canStopSafely`.
 
