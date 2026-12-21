@@ -148,7 +148,7 @@ class RingAgent(TableAgent):
                  pf_no_limp: bool = False, station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
                  station_hands: int = STATION_HANDS, pf_defend: float = 0.0, pf_light3: float = 0.0,
                  pf_flat3: float = 0.0, aggro_damp: float = 0.0, eq_escalate: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
-                 eq_thin: float = 0.0, eq_commit: float = 0.0, eq_commit_from: int = 2, pf_hyper3: float = 0.0,
+                 eq_thin: float = 0.0, eq_commit: float = 0.0, eq_commit_from: int = 2, eq_bluff: float = 0.0, pf_hyper3: float = 0.0,
                  pf_hyper_call: float = 0.0, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
@@ -187,6 +187,10 @@ class RingAgent(TableAgent):
         # Equity rule (pots of 3+ players): bet size as a pot fraction, and how much
         # lower the equity needed to bet or raise for value is (0: as tuned).
         self.eq_bet, self.eq_thin = eq_bet, eq_thin
+        # ... and checked to with one or two opponents left, it bets (eq_bet) this share
+        # of the hands it would otherwise check (0: off).  DevFun's regulars go to
+        # showdown in 13-17% of hands.
+        self.eq_bluff = eq_bluff
         # Equity rule once a street has escalated (a bet and a raise or more): each
         # re-raise narrows the raiser's range (multiway/strength.py), and we re-raise
         # only with at least this much equity, else call or fold on the price (0: off).
@@ -847,6 +851,8 @@ class RingAgent(TableAgent):
             if b is not None and eq > need:
                 return Action.raise_to(int(min(max(real.max_bet() + pot + to_call, b[0]), b[1])))
             return Action.call() if eq > odds + 0.05 else Action.fold()
-        if b is not None and eq > 0.6 - 0.07 * (k - 1) - self.eq_thin:
+        value = eq > 0.6 - 0.07 * (k - 1) - self.eq_thin
+        bluff = self.eq_bluff > 0 and k <= 2 and real.street > PREFLOP and self.rng.random() < self.eq_bluff
+        if b is not None and (value or bluff):
             return Action.raise_to(int(min(max(real.max_bet() + round(self.eq_bet * pot), b[0]), b[1])))
         return Action.call()

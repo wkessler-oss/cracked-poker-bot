@@ -521,3 +521,22 @@ def test_commit_guard_can_start_at_a_4bet():
         agent.real, agent.beliefs = s.clone(), np.ones((3, len(HOLE_CARDS)))
         assert repr(agent._equity_act(masked_view(s, 2)))[0] == want
         assert agent.commit_checks == checks
+
+
+@pytest.mark.parametrize("bluff, bets", [(0.0, False), (1.0, True)])
+def test_equity_rule_bluffs_when_checked_to(monkeypatch, bluff, bets):
+    import pokerbot.multiway.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "equity", lambda *a, **k: 0.2)  # air
+    rng = random.Random(4)
+    cards = rng.sample(range(52), 11)
+    hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
+    s = TableState.new_hand(TableConfig(), [20000] * 3, 0, hole, tuple(cards[6:]))
+    for a in (Action.call(), Action.call(), Action.call()):  # limped to the flop, three players
+        s.apply(a)
+    s.apply(Action.call())  # checked to the next player
+    agent = RingAgent({}, None, equity_samples=10, eq_bluff=bluff)
+    agent.new_hand(s.to_act, 3, 0)
+    agent.real, agent.beliefs = s.clone(), np.ones((3, len(HOLE_CARDS)))
+    a = agent._equity_act(masked_view(s, s.to_act))
+    assert (a.kind == Action.raise_to(1).kind) == bets
