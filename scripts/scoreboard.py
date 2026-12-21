@@ -48,7 +48,7 @@ from pokerbot.solver.blueprint import Blueprint  # noqa: E402
 BASELINES = ("equity", "shove", "mixed")
 
 
-READ_OPTIONS = ("station_tilt", "pf_defend", "aggro_damp", "pf_hyper3", "pf_hyper_call", "eq_commit")  # RingAgent options that use agent.reads
+READ_OPTIONS = ("station_tilt", "pf_defend", "aggro_damp", "pf_hyper3", "pf_hyper_call", "eq_commit", "read_bluff")  # RingAgent options that use agent.reads
 
 
 def make_field(name: str, seed: int, pf=None, hu=None, search: float = 0.3, n: int = 5):

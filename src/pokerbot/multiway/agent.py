@@ -68,6 +68,8 @@ MANIAC_CHANCES = 15  # ... over at least this many chances (DevFun maniacs 3-bet
 HYPER_PFR = 0.4  # aggro_damp: a player who raises preflop this share of hands or more ...
 HYPER_HANDS = 30  # ... over at least this many hands (DevFun's donors: PFR 44-57%; regulars 15-22%)
 DAMP_FLOOR = 1e-3  # aggro_damp: likelihoods are floored here before tempering (no hand ruled out)
+FOLDER_WTSD = 0.22  # read_bluff: a player reaching showdown in at most this share of flops seen ...
+FOLDER_FLOPS = 15  # ... over at least this many flops (DevFun regulars 13-16%, fish 22%)
 COMMIT_BB = 40  # eq_commit: calls of at least this many big blinds facing a re-raise are checked
 _DUMMY = Deal(hole=((0, 1), (2, 3)), board=(4, 5, 6, 7, 8))
 
@@ -148,7 +150,7 @@ class RingAgent(TableAgent):
                  pf_no_limp: bool = False, station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
                  station_hands: int = STATION_HANDS, pf_defend: float = 0.0, pf_light3: float = 0.0,
                  pf_flat3: float = 0.0, aggro_damp: float = 0.0, eq_escalate: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
-                 eq_thin: float = 0.0, eq_commit: float = 0.0, eq_commit_from: int = 2, eq_bluff: float = 0.0, pf_hyper3: float = 0.0,
+                 eq_thin: float = 0.0, eq_commit: float = 0.0, eq_commit_from: int = 2, eq_bluff: float = 0.0, read_bluff: float = 0.0, pf_hyper3: float = 0.0,
                  pf_hyper_call: float = 0.0, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
@@ -191,6 +193,14 @@ class RingAgent(TableAgent):
         # of the hands it would otherwise check (0: off).  DevFun's regulars go to
         # showdown in 13-17% of hands.
         self.eq_bluff = eq_bluff
+        # Against players the reads have down as giving up before showdown (WTSD at most
+        # FOLDER_WTSD over FOLDER_FLOPS flops): checked to after the flop, bet this share
+        # of the hands we would check, in both the equity rule (every opponent left a
+        # folder, one or two of them) and the heads-up search (its check mass moves to
+        # its smallest bet) (0: off).
+        self.read_bluff = read_bluff
+        self.read_bluffs = 0
+        self._folders: dict = {}
         # Equity rule once a street has escalated (a bet and a raise or more): each
         # re-raise narrows the raiser's range (multiway/strength.py), and we re-raise
         # only with at least this much equity, else call or fold on the price (0: off).
@@ -275,6 +285,7 @@ class RingAgent(TableAgent):
         self._stations = {}
         self._maniacs: dict = {}
         self._hypers = {}
+        self._folders = {}
         self.pf = self.preflop.get(n)
         self.pf_node = 0
         self.pf_lost = self.pf is None
@@ -514,6 +525,18 @@ class RingAgent(TableAgent):
             self._hypers[seat] = yes
         return self._hypers[seat]
 
+    def is_folder(self, seat: int) -> bool:
+        """Whether the reads have ``seat``'s player reaching showdown in at most FOLDER_WTSD
+        of the flops they see, over FOLDER_FLOPS flops or more (cached per hand)."""
+        if seat not in self._folders:
+            name = self.seat_names[seat] if self.seat_names else None
+            yes = False
+            if self.reads is not None and name is not None and seat != self.seat:
+                est = self.reads.estimate(name, "wtsd", -1)
+                yes = est.opportunities >= FOLDER_FLOPS and est.value <= FOLDER_WTSD
+            self._folders[seat] = yes
+        return self._folders[seat]
+
     def _update(self, seat: int, likelihood) -> None:
         """Multiply ``seat``'s range by an action's likelihood (tempered for hypers)."""
         if self.aggro_damp > 0 and seat != self.seat and self.is_hyper(seat):
@@ -663,6 +686,25 @@ class RingAgent(TableAgent):
         self.max_decision_seconds = max(self.max_decision_seconds, time.perf_counter() - t0)
         return action
 
+    def _read_bluff_hu(self, strat, t, node):
+        """read_bluff in the heads-up search: against a folder, with nothing to call, move
+        that share of every hand's check probability to the smallest bet."""
+        villain = next((s for s in self.real.in_hand() if s != self.seat), None)
+        if villain is None or self.real.to_call() > 0 or not self.is_folder(villain):
+            return strat
+        s0, nc = int(t.child_start[node]), int(t.num_children[node])
+        amts = [int(t.edge_amount[s0 + e]) for e in range(nc)]
+        bets = [e for e in range(nc) if amts[e] > 0]
+        if 0 not in amts or not bets:
+            return strat
+        check, bet = amts.index(0), min(bets, key=lambda e: amts[e])
+        strat = strat.copy()
+        moved = self.read_bluff * strat[:, check]
+        strat[:, bet] += moved
+        strat[:, check] -= moved
+        self.read_bluffs += 1
+        return strat
+
     def _heads_up_street(self, street: int) -> bool:
         folded_before = {s for st in range(street) for s, a in self.real.history[st]
                          if a.kind == ActionType.FOLD}
@@ -696,6 +738,8 @@ class RingAgent(TableAgent):
         strat = sub.strategy(node)
         if self.hu_purify > 0:
             strat = purify(strat, self.hu_purify)
+        if self.read_bluff > 0:
+            strat = self._read_bluff_hu(strat, t, node)
         if self.hu_overbet_floor > 0:
             s0, nc = int(t.child_start[node]), int(t.num_children[node])
             big = overbets([int(t.edge_amount[s0 + e]) for e in range(nc)], self.hu.state.committed)
@@ -853,6 +897,10 @@ class RingAgent(TableAgent):
             return Action.call() if eq > odds + 0.05 else Action.fold()
         value = eq > 0.6 - 0.07 * (k - 1) - self.eq_thin
         bluff = self.eq_bluff > 0 and k <= 2 and real.street > PREFLOP and self.rng.random() < self.eq_bluff
+        if not value and not bluff and self.read_bluff > 0 and k <= 2 and real.street > PREFLOP \
+                and all(self.is_folder(o) for o in opps) and self.rng.random() < self.read_bluff:
+            bluff = True
+            self.read_bluffs += 1
         if b is not None and (value or bluff):
             return Action.raise_to(int(min(max(real.max_bet() + round(self.eq_bet * pot), b[0]), b[1])))
         return Action.call()

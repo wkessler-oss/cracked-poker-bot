@@ -324,3 +324,15 @@ def test_power_watcher_registers_with_iokit():
 
     w = PowerWatcher(lambda: None, lambda: None, log=lambda m: None)
     assert w.start() and w.ok
+
+
+def test_arena_reads_give_showdown_rates_for_the_folder_read():
+    from pokerbot.devfun.reads import ArenaReads
+    from pokerbot.multiway.agent import FOLDER_FLOPS, FOLDER_WTSD
+
+    stats = {"r1": {"sampleSize": 4000, "wtsd": 0.13}, "f1": {"sampleSize": 400, "wtsd": 0.43}}
+    reads = ArenaReads(stats.get, background=False)
+    reads.note([{"agentId": "r1", "agentName": "reg"}, {"agentId": "f1", "agentName": "fish"}])
+    reg, fish = reads.estimate("reg", "wtsd", -1), reads.estimate("fish", "wtsd", -1)
+    assert reg.opportunities == 1000 >= FOLDER_FLOPS and reg.value <= FOLDER_WTSD
+    assert fish.value > FOLDER_WTSD

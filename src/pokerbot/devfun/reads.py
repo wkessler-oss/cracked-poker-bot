@@ -22,8 +22,12 @@ from ..opponents.store import Estimate
 # Our stat -> (the arena's field, share of hands that are chances for it).  The
 # arena gives rates per hand sample, not chance counts; a single raise to face
 # comes up in roughly a third of hands.
-FIELDS = {("vpip", 0): ("vpip", 1.0), ("pfr", 0): ("pfr", 1.0), ("three_bet", 0): ("threeBetPct", 0.3)}
-PRIOR = {"vpip": 0.3, "pfr": 0.2, "three_bet": 0.05}
+# (stat, street) -> (agent-stats key, share of sampleSize that are chances for it).
+# WTSD is showdowns per flop seen (our own 12% matches the arena's), and about a
+# quarter of the hands dealt see a flop.
+FIELDS = {("vpip", 0): ("vpip", 1.0), ("pfr", 0): ("pfr", 1.0), ("three_bet", 0): ("threeBetPct", 0.3),
+          ("wtsd", -1): ("wtsd", 0.25)}
+PRIOR = {"vpip": 0.3, "pfr": 0.2, "three_bet": 0.05, "wtsd": 0.2}
 WEIGHT = 20.0  # same shrinkage weight as the OpponentStore priors
 TTL = 1800.0  # seconds before an agent's stats are fetched again
 

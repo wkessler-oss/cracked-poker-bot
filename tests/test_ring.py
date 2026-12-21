@@ -540,3 +540,69 @@ def test_equity_rule_bluffs_when_checked_to(monkeypatch, bluff, bets):
     agent.real, agent.beliefs = s.clone(), np.ones((3, len(HOLE_CARDS)))
     a = agent._equity_act(masked_view(s, s.to_act))
     assert (a.kind == Action.raise_to(1).kind) == bets
+
+
+class _WtsdStore:  # showdowns per flop seen by name: (showdowns, flops)
+    counts = {"folder": (12, 80), "caller": (40, 80), "new": (1, 5)}
+
+    def estimate(self, name, stat, street):
+        from pokerbot.opponents.store import Estimate
+        assert (stat, street) == ("wtsd", -1)
+        k, n = self.counts.get(name, (0, 0))
+        return Estimate(k, n, prior=0.3, weight=20.0)
+
+
+def test_folders_are_read_from_showdown_rates():
+    agent = RingAgent({}, None, read_bluff=0.5)
+    agent.seat, agent.n = 3, 4
+    agent.seat_names = ["folder", "caller", "new", "folder"]  # seat 3 is us
+    agent.reads = _WtsdStore()
+    assert [agent.is_folder(s) for s in range(4)] == [True, False, False, False]
+
+
+@pytest.mark.parametrize("names, bets", [(["folder", "folder", None], True), (["folder", "caller", None], False)])
+def test_equity_rule_bluffs_only_when_every_opponent_folds_a_lot(monkeypatch, names, bets):
+    import pokerbot.multiway.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "equity", lambda *a, **k: 0.2)  # air
+    rng = random.Random(4)
+    cards = rng.sample(range(52), 11)
+    hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
+    s = TableState.new_hand(TableConfig(), [20000] * 3, 0, hole, tuple(cards[6:]))
+    for a in (Action.call(), Action.call(), Action.call()):  # limped to the flop, three players
+        s.apply(a)
+    s.apply(Action.call())  # checked to the next player
+    me = s.to_act
+    agent = RingAgent({}, None, equity_samples=10, read_bluff=1.0)
+    agent.seat_names = [None] * 3
+    for seat, name in zip([i for i in range(3) if i != me], names):
+        agent.seat_names[seat] = name
+    agent.reads = _WtsdStore()
+    agent.new_hand(me, 3, 0)
+    agent.real, agent.beliefs = s.clone(), np.ones((3, len(HOLE_CARDS)))
+    a = agent._equity_act(masked_view(s, me))
+    assert (a.kind == Action.raise_to(1).kind) == bets
+    assert agent.read_bluffs == (1 if bets else 0)
+
+
+def test_heads_up_read_bluff_moves_check_mass_to_the_smallest_bet():
+    from types import SimpleNamespace
+
+    rng = random.Random(4)
+    cards = rng.sample(range(52), 9)
+    s = TableState.new_hand(TableConfig(), [20000] * 2, 0, [tuple(cards[:2]), tuple(cards[2:4])], tuple(cards[4:]))
+    s.apply(Action.call())
+    s.apply(Action.call())  # on the flop, the big blind (seat 1) first to act
+    agent = RingAgent({}, None, read_bluff=0.5)
+    agent.seat_names = ["folder", None]
+    agent.reads = _WtsdStore()
+    agent.new_hand(1, 2, 0)
+    agent.real = s.clone()
+    tree = SimpleNamespace(child_start=np.array([0]), num_children=np.array([3]),
+                           edge_amount=np.array([0, 900, 300]))  # check, a big bet, a small bet
+    strat = np.tile([0.8, 0.1, 0.1], (len(HOLE_CARDS), 1))
+    out = agent._read_bluff_hu(strat, tree, 0)
+    assert np.allclose(out[0], [0.4, 0.1, 0.5]) and np.allclose(out.sum(axis=1), 1.0)
+    agent.seat_names = ["caller", None]
+    agent._folders = {}
+    assert np.allclose(agent._read_bluff_hu(strat, tree, 0), strat)  # not against a caller
