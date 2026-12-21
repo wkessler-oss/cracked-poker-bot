@@ -37,7 +37,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from pokerbot.multiway.agent import RingAgent  # noqa: E402
-from pokerbot.multiway.arena import ring_match  # noqa: E402
+from pokerbot.multiway.arena import ring_deals  # noqa: E402
 from pokerbot.multiway.bots import EquityBot, RingCallBot, RingRaiseBot, RingRandomBot, ShoveBot  # noqa: E402
 from pokerbot.multiway.preflop import PreflopBlueprint  # noqa: E402
 from pokerbot.multiway.templates import DEVFUN, LIVE, TEMPLATES, template_field  # noqa: E402
@@ -134,7 +134,7 @@ def main():
           + (f", both arms {' '.join(args.base)}" if args.base else ""), flush=True)
     for name in args.fields.split(","):
         t0 = time.time()
-        res = {}
+        gens = {}
         for on in arms:
             kw = {} if not on or option in ("models", "pf_bb") else {option: on_value}
             hero_pf = pf
@@ -160,8 +160,15 @@ def main():
                     agent.reads = store
                 observer = StoreFeeder(store)
             agents, pick = make_field(name, args.seed, pf, hu, args.search_seconds, args.opponents)
-            res[on] = bb100(ring_match(agent, agents, args.deals, seed=args.seed, pick=pick,
-                                          stack_bb=args.stack_bb, observer=observer).per_deal)
+            gens[on] = ring_deals(agent, agents, args.deals, seed=args.seed, pick=pick,
+                                  stack_bb=args.stack_bb, observer=observer)
+        # The arms take turns deal by deal, so both see the same machine load (the search
+        # is time-limited; arms played one after the other drifted apart under load).
+        per = {on: np.empty(args.deals) for on in arms}
+        for d in range(args.deals):
+            for on in arms:
+                per[on][d] = next(gens[on])
+        res = {on: bb100(x) for on, x in per.items()}
         line = "  ".join(f"{'' if on is None else ('on ' if on else 'off')}{x.mean():+8.1f} ± {ci95(x):6.1f}"
                          for on, x in res.items())
         if args.dump:

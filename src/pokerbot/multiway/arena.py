@@ -78,15 +78,16 @@ class RingResult:
     per_deal: np.ndarray = field(repr=False)
 
 
-def ring_match(hero: TableAgent, field_agents: list[TableAgent], deals: int, seed: int = 0,
+def ring_deals(hero: TableAgent, field_agents: list[TableAgent], deals: int, seed: int = 0,
                stack_bb: int = 100, config: TableConfig = TableConfig(),
-               pick: int | None = None, observer=None, reseed: bool = True) -> RingResult:
+               pick: int | None = None, observer=None, reseed: bool = True):
+    """Yield the hero's mean chips per hand for each deal of ``ring_match`` in turn, so
+    two matches can be interleaved deal by deal (a paired A/B whose arms then see the
+    same machine load, which a time-limited search depends on)."""
     n = (pick or len(field_agents)) + 1
     rng = random.Random(seed)
     pick_rng = random.Random(f"pick-{seed}")
-    per_deal = np.empty(deals)
     stacks = [stack_bb * config.big_blind] * n
-    t0 = time.perf_counter()
     for d in range(deals):
         cards = rng.sample(range(52), 2 * n + 5)
         hole = [tuple(cards[2 * i : 2 * i + 2]) for i in range(n)]
@@ -101,7 +102,15 @@ def ring_match(hero: TableAgent, field_agents: list[TableAgent], deals: int, see
                     if isinstance(getattr(a, "rng", None), random.Random):
                         a.rng.seed(f"{seed}:{d}:{r}:{i}")
             total += play_ring_hand(seats, stacks, 0, hole, board, config, observer)[r]
-        per_deal[d] = total / n
+        yield total / n
+
+
+def ring_match(hero: TableAgent, field_agents: list[TableAgent], deals: int, seed: int = 0,
+               stack_bb: int = 100, config: TableConfig = TableConfig(),
+               pick: int | None = None, observer=None, reseed: bool = True) -> RingResult:
+    t0 = time.perf_counter()
+    per_deal = np.fromiter(ring_deals(hero, field_agents, deals, seed, stack_bb, config, pick,
+                                      observer, reseed), float, deals)
     scale = 1000.0 / config.big_blind
     ci = 1.96 * per_deal.std(ddof=1) / math.sqrt(deals) * scale if deals > 1 else float("inf")
     return RingResult(MatchResult(per_deal.mean() * scale, ci, deals), time.perf_counter() - t0, per_deal)
