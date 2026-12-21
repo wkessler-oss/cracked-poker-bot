@@ -67,6 +67,9 @@ MANIAC_3BET = 0.2  # pf_defend: a player who re-raises a single raise this often
 MANIAC_CHANCES = 15  # ... over at least this many chances (DevFun maniacs 3-bet ~31%, the rest 4-7%)
 HYPER_PFR = 0.4  # aggro_damp: a player who raises preflop this share of hands or more ...
 HYPER_HANDS = 30  # ... over at least this many hands (DevFun's donors: PFR 44-57%; regulars 15-22%)
+HYPER_AF = 8.0  # ... and, where the reads know it (the arena's AF), this aggression factor or more:
+# a loose raiser with AF 4.9 (Slippin' Jimmy, PFR 66%) is not a bluffing machine (AF 23-30); damping his
+# raises called down top pair against trips for 1,183 chips on 2026-12-21.
 DAMP_FLOOR = 1e-3  # aggro_damp: likelihoods are floored here before tempering (no hand ruled out)
 FOLDER_WTSD = 0.22  # read_bluff: a player reaching showdown in at most this share of flops seen ...
 FOLDER_FLOPS = 15  # ... over at least this many flops (DevFun regulars 13-16%, fish 22%)
@@ -522,6 +525,10 @@ class RingAgent(TableAgent):
             if self.reads is not None and name is not None and seat != self.seat:
                 est = self.reads.estimate(name, "pfr", 0)
                 yes = est.opportunities >= HYPER_HANDS and est.value >= HYPER_PFR
+                if yes:
+                    af = self.reads.estimate(name, "af_share", -1)
+                    if af.opportunities >= HYPER_HANDS and af.raw < HYPER_AF / (1.0 + HYPER_AF):
+                        yes = False
             self._hypers[seat] = yes
         return self._hypers[seat]
 

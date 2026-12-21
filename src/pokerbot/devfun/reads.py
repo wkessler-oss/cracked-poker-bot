@@ -27,7 +27,11 @@ from ..opponents.store import Estimate
 # quarter of the hands dealt see a flop.
 FIELDS = {("vpip", 0): ("vpip", 1.0), ("pfr", 0): ("pfr", 1.0), ("three_bet", 0): ("threeBetPct", 0.3),
           ("wtsd", -1): ("wtsd", 0.25)}
-PRIOR = {"vpip": 0.3, "pfr": 0.2, "three_bet": 0.05, "wtsd": 0.2}
+PRIOR = {"vpip": 0.3, "pfr": 0.2, "three_bet": 0.05, "wtsd": 0.2, "af_share": 0.7}
+# The arena's AF ((bets + raises) / calls, every street) as a rate: AF / (1 + AF),
+# the aggressive share of bets, raises and calls.
+CONVERT = {"af_share": lambda af: af / (1.0 + af)}
+FIELDS[("af_share", -1)] = ("af", 1.0)
 WEIGHT = 20.0  # same shrinkage weight as the OpponentStore priors
 TTL = 1800.0  # seconds before an agent's stats are fetched again
 
@@ -88,6 +92,7 @@ class ArenaReads:
         rate, hands = got[1].get(key), got[1].get("sampleSize")
         if not isinstance(rate, (int, float)) or not isinstance(hands, (int, float)) or hands <= 0:
             return Estimate(0, 0, prior, WEIGHT)
+        rate = CONVERT.get(stat, lambda x: x)(rate)
         n = int(hands * share)
         return Estimate(int(round(rate * n)), n, prior, WEIGHT)
 

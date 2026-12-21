@@ -336,3 +336,19 @@ def test_arena_reads_give_showdown_rates_for_the_folder_read():
     reg, fish = reads.estimate("reg", "wtsd", -1), reads.estimate("fish", "wtsd", -1)
     assert reg.opportunities == 1000 >= FOLDER_FLOPS and reg.value <= FOLDER_WTSD
     assert fish.value > FOLDER_WTSD
+
+
+def test_hypers_need_a_high_aggression_factor_where_the_arena_gives_one():
+    """Slippin' Jimmy raises 66% preflop but has AF 4.9: not a hyper (we called his
+    trips down with top pair after damping his raises).  A MonaSex-like AF 23 is."""
+    from pokerbot.devfun.reads import ArenaReads
+    from pokerbot.multiway.agent import RingAgent
+
+    stats = {"sj": {"sampleSize": 6959, "pfr": 0.66, "af": 4.9}, "mk": {"sampleSize": 3000, "pfr": 0.56, "af": 23.0},
+             "new": {"sampleSize": 3000, "pfr": 0.56}}  # no AF yet: the preflop read alone
+    reads = ArenaReads(stats.get, background=False)
+    reads.note([{"agentId": a, "agentName": a} for a in stats])
+    agent = RingAgent({}, None, aggro_damp=0.8)
+    agent.seat, agent.n, agent.reads = 3, 4, reads
+    agent.seat_names = ["sj", "mk", "new", None]
+    assert [agent.is_hyper(s) for s in range(3)] == [False, True, True]

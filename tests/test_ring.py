@@ -396,6 +396,8 @@ class _PfrStore:  # preflop raise counts by name: (raised hands, hands)
 
     def estimate(self, name, stat, street):
         from pokerbot.opponents.store import Estimate
+        if stat == "af_share":  # like the OpponentStore: no aggression factor known
+            return Estimate(0, 0, prior=0.7, weight=20.0)
         assert (stat, street) == ("pfr", 0)
         k, n = self.counts.get(name, (0, 0))
         return Estimate(k, n, prior=0.2, weight=20.0)
