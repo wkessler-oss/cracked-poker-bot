@@ -28,12 +28,13 @@ from pokerbot.devfun.power import PowerWatcher  # noqa: E402
 from pokerbot.devfun.client import BASE_URL, LEFT, Client  # noqa: E402
 from pokerbot.devfun.mock import KEY, MockArena, serve  # noqa: E402
 from pokerbot.multiway.agent import RingAgent  # noqa: E402
+from pokerbot.devfun.season import current_playground  # noqa: E402
 from pokerbot.devfun.reads import ArenaReads, api_fetch  # noqa: E402
 from pokerbot.multiway.bots import EquityBot, RingRandomBot  # noqa: E402
 from pokerbot.multiway.preflop import PreflopBlueprint  # noqa: E402
 from pokerbot.solver.blueprint import Blueprint  # noqa: E402
 
-COMPETITIONS = {"playground": "cmxq52bem0d98o0017bxbvndo", "eval": "seed_poker_eval_s1"}
+EVAL = "seed_poker_eval_s1"
 
 
 DONE_CODE = 3  # exit code after a requested leave (supervise.py --done-code 3: no restart)
@@ -89,7 +90,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--mock", action="store_true", help="play a local mock of the arena")
     p.add_argument("--competition", default="playground",
-                   help="playground, eval, or a competition id (free competitions only)")
+                   help="playground (the season that is on now), eval, or a competition id (free competitions only)")
     p.add_argument("--hands", type=int, default=None, help="stop after this many hands")
     p.add_argument("--hours", type=float, default=None, help="stop after this many hours")
     p.add_argument("--search-seconds", type=float, default=4.0, help="cap on search time per decision")
@@ -111,8 +112,14 @@ def main() -> None:
                    help="a RingAgent option, name[=value] (repeatable), e.g. pf_defend=0.3; "
                         "options that need opponent reads use the arena's public agent stats")
     args = p.parse_args()
-    competition = COMPETITIONS.get(args.competition, args.competition)
-    benchmark = args.competition == "eval" or competition == COMPETITIONS["eval"]
+    follow = args.competition == "playground" and not args.mock  # whichever season is on
+    competition = EVAL if args.competition == "eval" else args.competition
+    if follow:
+        competition = current_playground(args.base_url)
+        if competition is None:
+            sys.exit("no Playground season is on right now")
+        print(f"playground season {competition}")
+    benchmark = competition == EVAL
     fetch = []  # filled once the client exists: reads fetch through its api()
     reads = None
     if any(o in agent_options(args.agent_option) for o in READ_OPTIONS):
@@ -145,6 +152,8 @@ def main() -> None:
     client.reads = reads
     fetch.append(api_fetch(client.api, competition))
     client.leave_file = args.leave_file
+    if follow:
+        client.current_season = lambda: current_playground(args.base_url)
     if os.path.exists(args.leave_file):  # a request left over from an earlier run
         os.remove(args.leave_file)
     if args.sleep_hook:
