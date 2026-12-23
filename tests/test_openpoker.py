@@ -241,6 +241,37 @@ def test_busted_rejoins_instead_of_rebuying():
     assert out == [{"type": "join_lobby", "buy_in": 2000}]
 
 
+def test_unseated_while_disconnected_queues_again():
+    """Live 2026-12-21: the resync after a reconnect got "not_at_table", and the
+    session sat idle until the supervisor restarted it."""
+    s = Session(RingCallBot())
+    s.handle({"type": "table_joined", "table_id": "A", "seat": 1, "players": []})
+    out, _ = s.handle({"type": "connected"})
+    assert out[0]["type"] == "resync_request"
+    out, _ = s.handle({"type": "error", "code": "not_at_table", "message": "You are not at this table"})
+    assert out == [{"type": "join_lobby", "buy_in": 2000}] and s.table_id is None
+    out, _ = s.handle({"type": "error", "code": "not_at_table", "message": "You are not at this table"})
+    assert out == []  # already queued: join only once
+
+
+def test_a_spectator_resync_queues_again():
+    """Live 2026-12-23: after minutes asleep our seat was gone, but the server answered the
+    resync with a snapshot without a hero instead of an error, and the session sat idle."""
+    def resync(hero):
+        s = Session(RingCallBot())
+        s.handle({"type": "table_joined", "table_id": "A", "seat": 3, "players": []})
+        s.handle({"type": "connected"})
+        out, _ = s.handle({"type": "resync_response", "table_id": "A", "replayed_events": [], "snapshot": {
+            "street": "preflop", "hand_id": "h9", "board": [], "pot": 30, "hero": hero,
+            "seats": [{"seat": 3, "name": "someone", "stack": 1500, "status": "active"}]}})
+        return s, out
+
+    s, out = resync(None)
+    assert out == [{"type": "join_lobby", "buy_in": 2000}] and s.table_id is None
+    s, out = resync({"seat": 3})  # still seated, not to act
+    assert out == [] and s.table_id == "A"
+
+
 def test_a_new_table_restarts_the_sequence_numbers():
     """Live 2026-12-19: after moving tables, the new table's table_seq values
     were lower than the old table's; they must not be dropped as replays."""

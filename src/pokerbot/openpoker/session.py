@@ -327,6 +327,8 @@ class Session:
             out += o
             req = r or req
         snap = msg.get("snapshot")
+        if snap and "hero" in snap and snap["hero"] is None and self.table_id is not None:
+            return self._on_table_closed(msg)  # answered as a spectator: our seat is gone, queue again
         if snap:
             o, r = self.handle({**snap, "type": "table_state", "_resync": True})
             out += o
@@ -384,6 +386,8 @@ class Session:
             return [{"type": "rebuy", "amount": 0}], None  # balance below the minimum: rebuy, then join
         if code == "cannot_rebuy":
             return [{"type": "join_lobby", "buy_in": self.buy_in}], None
+        if code == "not_at_table" and self.table_id is not None:
+            return self._on_table_closed(msg)  # unseated while we were disconnected: queue again
 
     # ------------------------------------------------------------ checks
     def _break(self, why: str, rules: bool = True):
