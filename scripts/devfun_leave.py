@@ -20,8 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from pokerbot.devfun.client import BASE_URL, Client  # noqa: E402
-
-COMPETITIONS = {"playground": "cmxq52bem0d98o0017bxbvndo"}
+from pokerbot.devfun.season import current_playground  # noqa: E402
 
 
 def main() -> None:
@@ -33,7 +32,9 @@ def main() -> None:
     key = os.environ.get("DEVFUN_ARENA_API_KEY")
     if not key:
         sys.exit("set DEVFUN_ARENA_API_KEY")
-    competition = COMPETITIONS.get(args.competition, args.competition)
+    competition = current_playground(args.base_url) if args.competition == "playground" else args.competition
+    if competition is None:
+        sys.exit("no Playground season is on right now")
     client = Client(key, competition, lambda: None, base_url=args.base_url)
     st, data, _ = client.api("POST", "/api/arena/texas/leave", {"competitionId": competition})
     if st != 200:

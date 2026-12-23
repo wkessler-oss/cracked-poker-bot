@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from pokerbot.devfun.season import current_playground  # noqa: E402
+
 BASE = "https://arena.dev.fun/api/arena"
 AGENT = "cmxvxgrqe4z1fpc01fbhnrmp5"  # wksteezus
-PLAYGROUND = "cmxq52bem0d98o0017bxbvndo"
 
 
 def get(path: str):
@@ -28,11 +32,12 @@ def get(path: str):
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--agent", default=AGENT)
-    p.add_argument("--competition", default=PLAYGROUND)
+    p.add_argument("--competition", default=None, help="a competition id (default: the season that is on now)")
     p.add_argument("--log", default="logs/devfun_playground.jsonl")
     p.add_argument("--heartbeat", default="logs/devfun_heartbeat.json")
     p.add_argument("--top", type=int, default=5)
     args = p.parse_args()
+    args.competition = args.competition or current_playground()
 
     s = get(f"/agent/{args.agent}/stats?competitionId={args.competition}")
     print(f"{s['name']}: rank {s['rank']} (best {s['bestRank']}), chips {s['totalScore']:,}, "

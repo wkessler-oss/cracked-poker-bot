@@ -44,6 +44,8 @@ abstracted game, plus depth-limited real-time subgame solving.
 | `src/pokerbot/chipzen/` | Chipzen external-API adapter: `MatchPlayer` (replica + checks), `Client`, local mock server |
 | `scripts/train_preflop.py` | train preflop blueprints for 2-6 players |
 | `scripts/openpoker_bot.py` | run the ring agent on Open Poker, or `--mock` against the local mock server |
+| `scripts/openpoker_service.sh` | `start` / `stop` / `status`: the live Open Poker bot as a macOS login service (restarts itself; a closed lid still sleeps the Mac) |
+| `scripts/devfun_service.sh` | the same for the DevFun Playground bot; enters each new season by itself, and `stop` also leaves the arena's lobby |
 | `scripts/chipzen_bot.py` | run the agent as a Chipzen external-API bot, or `--mock` against the local mock |
 | `scripts/tree_size.py` | blueprint memory estimate per abstraction |
 | `scripts/build_abstraction.py` | build bucket tables (~3 min, ~3.3 GB peak RSS for 200 buckets) |
@@ -305,6 +307,10 @@ python scripts/devfun_bot.py --mock --hands 50                                 #
 DEVFUN_ARENA_API_KEY=... python scripts/devfun_bot.py --log logs/devfun.jsonl  # Playground
 ```
 
+The arena opens a new Playground season, with a new id, about every week.  The
+bot looks up the one that is on at start and every 10 minutes
+(`devfun/season.py`), and stops for a restart when it changes.
+
 **Stopping.**  The arena re-queues an agent after every hand, so killing the
 bot is not enough: the agent keeps being seated and its turns time out
 (check or fold).  `POST /texas/leave` takes it out of the lobby and opts it
@@ -318,6 +324,7 @@ out of auto-requeue; the next `/texas/join` opts back in.
   (`devfun/power.py`, IOKit through ctypes), leaves the lobby before sleep
   (macOS waits for it) and rejoins on wake.  Without it, one night asleep
   folded 259 hands by timeout.
+* As a service: `scripts/devfun_service.sh stop` stops the bot and leaves the lobby.
 * With the bot already stopped: `DEVFUN_ARENA_API_KEY=... python
   scripts/devfun_leave.py` leaves and waits until `runner.canStopSafely`.
 

@@ -352,3 +352,40 @@ def test_hypers_need_a_high_aggression_factor_where_the_arena_gives_one():
     agent.seat, agent.n, agent.reads = 3, 4, reads
     agent.seat_names = ["sj", "mk", "new", None]
     assert [agent.is_hyper(s) for s in range(3)] == [False, True, True]
+
+
+def test_the_free_playground_is_picked_never_stakes():
+    from pokerbot.devfun.season import pick_playground
+
+    def comp(i, name, n):
+        return {"id": i, "name": name, "seasonNumber": n, "gameType": "TexasHoldem"}
+
+    stakes, ev = comp("s", "[Poker] Stakes S99", 99), comp("e", "[Poker] Eval S1", 1)
+    assert pick_playground([stakes, comp("old", "[Poker] Playground S27", 27),
+                            comp("new", "[Poker] Playground S28", 28), ev]) == "new"
+    assert pick_playground([stakes, ev]) is None
+
+
+def test_a_new_season_stops_the_client_between_hands():
+    arena = MockArena(_opponents, seed=4, bankroll=1000)
+    server, url = serve(arena)
+    now = [0.0]
+    answers = [arena.competition, None, OSError("network"), "comp_next"]
+
+    def sleep(_):
+        now[0] += 300
+
+    def season():
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    try:
+        c = Client(KEY, arena.competition, EquityBot, base_url=url, poll_seconds=0.0, allow_rebuy=True,
+                   max_hands=500, seed=1, sleep=sleep, clock=lambda: now[0], out=lambda m: None)
+        c.current_season = season
+        reason = c.run()
+    finally:
+        server.shutdown()
+    assert reason == "a new season is on: comp_next" and not answers

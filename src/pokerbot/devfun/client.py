@@ -38,6 +38,7 @@ class Stop(Exception):
 
 
 LEFT = "left the lobby"  # stop reason after a requested leave
+SEASON_CHECK_SECONDS = 600
 
 
 class Client:
@@ -79,6 +80,10 @@ class Client:
         # until on_wake.  The lock keeps a join from crossing the sleep-time leave.
         self.paused = False
         self.lobby_lock = threading.Lock()
+        # Returns the id of the season that is on now (devfun.season); when it is no longer
+        # ours the client stops, and a restart enters the new season.
+        self.current_season = None
+        self.season_checked = clock()
 
     # ------------------------------------------------------------ plumbing
     def log(self, kind: str, data) -> None:
@@ -128,6 +133,7 @@ class Client:
             return
         st, data, hdr = self.api("GET", "/api/arena/texas/pending-actions" + self.query)
         if not self._ok(st, data, hdr, "pending-actions"):
+            self.check_season()
             return
         self._track(data)
         if not self.leaving and self.leave_file and os.path.exists(self.leave_file):
@@ -135,6 +141,8 @@ class Client:
         tables = sorted(data.get("tables") or [], key=lambda t: t.get("actionDeadlineAt") or float("inf"))
         for t in tables:
             self.act(t)
+        if not tables:
+            self.check_season()
         if self.leaving:
             if not tables and not data.get("activeTables") and (data.get("runner") or {}).get("canStopSafely"):
                 raise Stop(LEFT)
@@ -151,6 +159,18 @@ class Client:
         with self.lobby_lock:
             if not self.paused:
                 self.join()
+
+    def check_season(self) -> None:
+        if self.current_season is None or self.clock() - self.season_checked < SEASON_CHECK_SECONDS:
+            return
+        self.season_checked = self.clock()
+        try:
+            now = self.current_season()
+        except (OSError, ValueError) as e:
+            self.log("http_error", {"what": "season", "status": 0, "body": {"error": repr(e)}})
+            return
+        if now is not None and now != self.competition:
+            raise Stop(f"a new season is on: {now}")
 
     def tick_benchmark(self) -> None:
         st, data, hdr = self.api("GET", "/api/arena/texas/benchmark/status" + self.query)
