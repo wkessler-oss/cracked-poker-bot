@@ -890,7 +890,9 @@ class RingAgent(TableAgent):
         eq = equity(view.hole[me], view.visible_board(), [self.beliefs[o] for o in opps],
                     self.equity_samples, self.rng)
         k = len(opps)
-        to_call, pot = real.to_call(), real.pot
+        to_call = real.to_call()
+        ours = real.committed[me] + to_call  # chips bet beyond our stack go back to the bettor
+        pot = sum(min(c, ours) for c in real.committed)
         b = real.raise_bounds()
         if to_call > 0 and self.eq_commit > 0:
             eq = self._commit_equity(view, opps, to_call, eq)

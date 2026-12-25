@@ -489,6 +489,27 @@ def test_flat_calls_become_three_bets_only_against_hypers(preflop3, small_bluepr
     assert not agent.pf_lost
 
 
+@pytest.mark.parametrize("eq, want", [(0.35, "f"), (0.60, "c")])
+def test_equity_rule_prices_only_the_chips_our_stack_can_win(monkeypatch, eq, want):
+    """An all-in for far more than we have: the part above our stack goes back to the
+    bettor, so calling 980 into a 60 pot takes ~49% equity, not the ~2% of the full bet."""
+    import pokerbot.multiway.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "equity", lambda *a, **k: eq)
+    cards = random.Random(4).sample(range(52), 11)
+    hole = [tuple(cards[i:i + 2]) for i in (0, 2, 4)]
+    s = TableState.new_hand(TableConfig(), [1000, 60_000, 60_000], 0, hole, tuple(cards[6:]))
+    while s.street == 0:
+        s.apply(Action.call())
+    s.apply(Action.raise_to(59_980))  # the small blind bets it all
+    s.apply(Action.fold())
+    assert s.to_act == 0 and s.to_call() == 980
+    agent = RingAgent({}, None, equity_samples=10)
+    agent.new_hand(0, 3, 0)
+    agent.real, agent.beliefs = s.clone(), np.ones((3, len(HOLE_CARDS)))
+    assert repr(agent._equity_act(masked_view(s, 0)))[0] == want
+
+
 def test_commit_guard_leaves_preflop_alone():
     """The equity rule also plays preflop once the blueprint is lost: no board to cut ranges on."""
     rng = random.Random(4)
