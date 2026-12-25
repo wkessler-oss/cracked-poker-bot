@@ -143,13 +143,23 @@ def drop_rare(strategy: np.ndarray, columns: np.ndarray, floor: float) -> np.nda
     return np.where(tot > 0, s / np.where(tot > 0, tot, 1), strategy)
 
 
+def cap_overbets(strategy: np.ndarray, columns: np.ndarray, edge_amounts: list[int]) -> np.ndarray:
+    """Move the given columns' probability to the biggest other raise, or to the call
+    (check) when there is none (edge amounts: fold < 0, call 0)."""
+    s = strategy.copy()
+    to = max(np.flatnonzero(~columns), key=lambda e: edge_amounts[e])
+    s[:, to] += s[:, columns].sum(axis=1)
+    s[:, columns] = 0.0
+    return s
+
+
 class RingAgent(TableAgent):
     def __init__(self, preflop: dict[int, PreflopBlueprint], hu_blueprint, seed: int = 0, *,
                  search_seconds: float | None = 5.0, search_iters: int = 100_000, k_cont: int = 4,
                  runouts: int = 1, equity_samples: int = 300, time_margin: float | None = None,
                  multiway_reads: bool = False, overbet_reads: bool = False, pf_safe: bool = False,
                  pf_purify: bool = False, pf_rank: bool = False, pf_deep_cap: bool = False,
-                 hu_purify: float = 0.0, hu_overbet_floor: float = 0.0, models=None,
+                 hu_purify: float = 0.0, hu_overbet_floor: float = 0.0, hu_overbet_cap: bool = False, models=None,
                  pf_no_limp: bool = False, station_tilt: float = 0.0, station_vpip: float = STATION_VPIP,
                  station_hands: int = STATION_HANDS, pf_defend: float = 0.0, pf_light3: float = 0.0,
                  pf_flat3: float = 0.0, aggro_damp: float = 0.0, eq_escalate: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
@@ -232,6 +242,8 @@ class RingAgent(TableAgent):
         # Narrower: only raises of more than OVERBET_RATIO times the pot (after calling)
         # are dropped, and only for hands that play them less often than this (0: off).
         self.hu_overbet_floor = hu_overbet_floor
+        # Never make those raises: the biggest smaller one (or the call) takes their share.
+        self.hu_overbet_cap = hu_overbet_cap
         # Opponent models (opponents/model.py PreflopModel) mixed into the preflop belief
         # updates; players are known by name through ``seat_names`` (set before new_hand).
         self.models = models
@@ -747,11 +759,13 @@ class RingAgent(TableAgent):
             strat = purify(strat, self.hu_purify)
         if self.read_bluff > 0:
             strat = self._read_bluff_hu(strat, t, node)
-        if self.hu_overbet_floor > 0:
+        if self.hu_overbet_floor > 0 or self.hu_overbet_cap:
             s0, nc = int(t.child_start[node]), int(t.num_children[node])
-            big = overbets([int(t.edge_amount[s0 + e]) for e in range(nc)], self.hu.state.committed)
+            amts = [int(t.edge_amount[s0 + e]) for e in range(nc)]
+            big = overbets(amts, self.hu.state.committed)
             if big.any():
-                strat = drop_rare(strat, big, self.hu_overbet_floor)
+                strat = (cap_overbets(strat, big, amts) if self.hu_overbet_cap
+                         else drop_rare(strat, big, self.hu_overbet_floor))
         probs = strat[hole_index(*hole)]
         e = self.rng.choices(range(len(probs)), weights=probs)[0]
         amt = int(t.edge_amount[t.child_start[node] + e])

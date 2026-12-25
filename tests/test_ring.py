@@ -224,6 +224,19 @@ def test_only_rare_overbets_are_dropped():
     assert np.allclose(d[1], s[1]) and np.allclose(d[2], s[2])  # frequent shoves stay
 
 
+def test_overbets_are_capped_at_the_biggest_smaller_raise():
+    import numpy as np
+
+    from pokerbot.multiway.agent import cap_overbets, overbets
+
+    amounts = [-1, 0, 640, 7619]  # fold, call, raise to 640, all-in 7619
+    big = overbets(amounts, [256, 100])
+    s = np.array([[0.1, 0.2, 0.3, 0.4], [0.0, 0.0, 0.0, 1.0]])
+    assert np.allclose(cap_overbets(s, big, amounts), [[0.1, 0.2, 0.7, 0], [0, 0, 1, 0]])
+    # no smaller raise: the call takes it, never the fold
+    assert np.allclose(cap_overbets(s[:, [0, 1, 3]], big[[0, 1, 3]], [-1, 0, 7619])[1], [0, 1, 0])
+
+
 def test_stations_are_read_from_the_store():
     from pokerbot.opponents.store import Estimate
 

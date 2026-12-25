@@ -17,8 +17,8 @@ HEARTBEAT=logs/devfun_heartbeat.json
 SUPERVISE=(--log logs/devfun_playground.jsonl --heartbeat "$HEARTBEAT"
            --summary logs/devfun_daily_summary.jsonl --stall-minutes 30)
 BOT=(.venv/bin/python -u scripts/devfun_bot.py --competition playground --allow-free-rebuy
-     --search-seconds 4 --sleep-hook --agent-option pf_deep_cap --agent-option aggro_damp=0.8
-     --agent-option pf_hyper_call=0.3 --agent-option hu_overbet_floor=0.25 --log logs/devfun_playground.jsonl)
+     --search-seconds 12 --sleep-hook --agent-option pf_deep_cap --agent-option aggro_damp=0.8
+     --agent-option pf_hyper_call=0.3 --agent-option hu_overbet_cap --log logs/devfun_playground.jsonl)
 . scripts/service_common.sh
 
 case "${1:-}" in
