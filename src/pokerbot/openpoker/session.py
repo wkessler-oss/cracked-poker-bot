@@ -327,8 +327,8 @@ class Session:
             out += o
             req = r or req
         snap = msg.get("snapshot")
-        if snap and "hero" in snap and snap["hero"] is None and self.table_id is not None:
-            return self._on_table_closed(msg)  # answered as a spectator: our seat is gone, queue again
+        if msg.get("role") == "spectator" and self.table_id is not None:
+            return self._on_table_closed(msg)  # our seat is gone: queue again
         if snap:
             o, r = self.handle({**snap, "type": "table_state", "_resync": True})
             out += o

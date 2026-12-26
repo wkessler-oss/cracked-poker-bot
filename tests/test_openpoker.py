@@ -255,20 +255,20 @@ def test_unseated_while_disconnected_queues_again():
 
 
 def test_a_spectator_resync_queues_again():
-    """Live 2026-12-23: after minutes asleep our seat was gone, but the server answered the
-    resync with a snapshot without a hero instead of an error, and the session sat idle."""
-    def resync(hero):
+    """Live 2026-12-26: after hours asleep our seat was gone, but the server answered the
+    resync as to a spectator (no "hero" key at all) instead of an error, and the session sat idle."""
+    def resync(role, **hero):
         s = Session(RingCallBot())
         s.handle({"type": "table_joined", "table_id": "A", "seat": 3, "players": []})
         s.handle({"type": "connected"})
-        out, _ = s.handle({"type": "resync_response", "table_id": "A", "replayed_events": [], "snapshot": {
-            "street": "preflop", "hand_id": "h9", "board": [], "pot": 30, "hero": hero,
+        out, _ = s.handle({"type": "resync_response", "table_id": "A", "role": role, "replayed_events": [], "snapshot": {
+            "street": "preflop", "hand_id": "h9", "board": [], "pot": 30, **hero,
             "seats": [{"seat": 3, "name": "someone", "stack": 1500, "status": "active"}]}})
         return s, out
 
-    s, out = resync(None)
+    s, out = resync("spectator")
     assert out == [{"type": "join_lobby", "buy_in": 2000}] and s.table_id is None
-    s, out = resync({"seat": 3})  # still seated, not to act
+    s, out = resync("player", hero={"seat": 3})  # still seated, not to act
     assert out == [] and s.table_id == "A"
 
 
