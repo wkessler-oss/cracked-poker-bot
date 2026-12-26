@@ -164,7 +164,7 @@ class RingAgent(TableAgent):
                  station_hands: int = STATION_HANDS, pf_defend: float = 0.0, pf_light3: float = 0.0,
                  pf_flat3: float = 0.0, aggro_damp: float = 0.0, eq_escalate: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
                  eq_thin: float = 0.0, eq_commit: float = 0.0, eq_commit_from: int = 2, eq_bluff: float = 0.0, read_bluff: float = 0.0, pf_hyper3: float = 0.0,
-                 pf_hyper_call: float = 0.0, name: str = "ring-agent"):
+                 pf_hyper_call: float = 0.0, pf_shove_top: float = 0.0, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
         self.rng = random.Random(seed)
@@ -244,6 +244,10 @@ class RingAgent(TableAgent):
         self.hu_overbet_floor = hu_overbet_floor
         # Never make those raises: the biggest smaller one (or the call) takes their share.
         self.hu_overbet_cap = hu_overbet_cap
+        # Facing a preflop all-in that costs more than PF_DEEP times the tree's stack (the tree
+        # takes every all-in for one of its own stack): call only with the equity for it
+        # against this top share of hands (0: off).  Live, 75 shown ones: 0.05 fits best.
+        self.pf_shove_top = pf_shove_top
         # Opponent models (opponents/model.py PreflopModel) mixed into the preflop belief
         # updates; players are known by name through ``seat_names`` (set before new_hand).
         self.models = models
@@ -632,6 +636,25 @@ class RingAgent(TableAgent):
         self.pf_shifts += 1
         return src, target, share
 
+    def _deep_shove_act(self, view: TableState) -> Action | None:
+        """pf_shove_top: call or fold to an all-in much deeper than the tree, else None."""
+        real, me = self.real, self.seat
+        cost = real.to_call()
+        if not self.pf_shove_top or self.pf is None:
+            return None
+        deep = PF_DEEP * self.pf.config.stack_bb * real.config.big_blind
+        raiser = next((s for s, a in reversed(real.history[PREFLOP]) if a.kind == ActionType.RAISE), None)
+        if raiser is None or not real.all_in(raiser) or cost <= deep:
+            return None
+        top = np.asarray(preflop_rank())[COMBO_CLASS] >= 1.0 - self.pf_shove_top
+        weights = [np.where(top, 1.0, 0.0) if real.committed[s] > deep else self.beliefs[s]
+                   for s in real.in_hand() if s != me and (real.all_in(s) or real.committed[s] > deep)]
+        eq = equity(view.hole[me], (), weights, self.equity_samples, self.rng)
+        ours = real.committed[me] + cost
+        pot = sum(min(c, ours) for c in real.committed)
+        self._lose_preflop()  # the tree has no such call: the equity rule plays on from here
+        return Action.call() if eq > cost / (pot + cost) + 0.05 else Action.fold()
+
     def _pf_act(self, hole) -> Action | None:
         if self.pf_lost:
             return None
@@ -695,7 +718,7 @@ class RingAgent(TableAgent):
         hole = view.hole[self.seat]
         action = None
         if real.street == PREFLOP:
-            action = self._pf_act(hole)
+            action = self._deep_shove_act(view) or self._pf_act(hole)
         elif self._heads_up_street(real.street):
             action = self._hu_act(view, hole, deadline)
         if action is None:

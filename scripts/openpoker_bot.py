@@ -38,7 +38,8 @@ def load_agent(args) -> RingAgent:
             preflop[n] = PreflopBlueprint.load(f)
     print(f"preflop blueprints for table sizes {sorted(preflop)}")
     hu = Blueprint.load(Blueprint.latest(args.hu_blueprint))
-    agent = RingAgent(preflop, hu, seed=random.randrange(2**31), search_seconds=args.search_seconds)
+    agent = RingAgent(preflop, hu, seed=random.randrange(2**31), search_seconds=args.search_seconds,
+                      pf_shove_top=args.pf_shove_top)
     print("warming up ...")
     agent.warmup()
     return agent
@@ -153,6 +154,9 @@ def main() -> None:
     p.add_argument("--hu-blueprint", default="checkpoints/medium500")
     p.add_argument("--search-seconds", type=float, default=4.0,
                    help="hard limit per solved decision (keep the slowest decision under 5 s)")
+    p.add_argument("--pf-shove-top", type=float, default=0.0,
+                   help="call preflop all-ins much deeper than the blueprint only with the equity for it "
+                        "against this top share of hands (0: off)")
     p.add_argument("--opponents-db", default="logs/opponents.db", help="opponent store, updated every hand")
     p.add_argument("--rules-file", default="logs/openpoker_rules.json",
                    help="table rules settled from live play, loaded at start and updated when they change")

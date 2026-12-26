@@ -523,6 +523,38 @@ def test_equity_rule_prices_only_the_chips_our_stack_can_win(monkeypatch, eq, wa
     assert repr(agent._equity_act(masked_view(s, 0)))[0] == want
 
 
+def _preflop_shove(hole, stack, caller_stack=None):
+    """The small blind (KK) moves all-in over our 50 open; the big blind calls short or folds."""
+    holes = [tuple(cards_from_str(h)) for h in (hole, "KcKd", "7c2d")]
+    s = TableState.new_hand(TableConfig(), [stack, stack, caller_stack or stack], 0, holes,
+                            tuple(cards_from_str("6cAd3s5dQs")))
+    s.apply(Action.raise_to(50))
+    s.apply(Action.raise_to(stack))
+    s.apply(Action.call() if caller_stack else Action.fold())
+    return s
+
+
+@pytest.mark.parametrize("hole, stack, caller, want", [
+    ("AhAs", 7000, None, "c"), ("QhQs", 7000, None, "c"),
+    ("Ah9h", 7000, None, "f"), ("AhTd", 7000, None, "f"), ("KhJs", 7000, None, "f"),
+    ("Ah9h", 7000, 1270, "f"),  # the live hand that lost 6,791
+    ("Ah9h", 2000, None, None),  # the depth the blueprint was trained at: left to it
+])
+def test_deep_preflop_shoves_are_called_only_by_the_strongest_hands(preflop3, hole, stack, caller, want):
+    s = _preflop_shove(hole, stack, caller)
+    agent = RingAgent({3: preflop3}, None, seed=1, equity_samples=2000, pf_shove_top=0.05)
+    agent.new_hand(0, 3, 0)
+    agent._sync(masked_view(s, 0))
+    a = agent._deep_shove_act(masked_view(s, 0))
+    assert (a and repr(a)[0]) == want
+    if want:
+        assert repr(agent.act(masked_view(s, 0)))[0] == want
+    off = RingAgent({3: preflop3}, None, seed=1)
+    off.new_hand(0, 3, 0)
+    off._sync(masked_view(s, 0))
+    assert off._deep_shove_act(masked_view(s, 0)) is None
+
+
 def test_commit_guard_leaves_preflop_alone():
     """The equity rule also plays preflop once the blueprint is lost: no board to cut ranges on."""
     rng = random.Random(4)

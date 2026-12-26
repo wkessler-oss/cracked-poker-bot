@@ -16,7 +16,7 @@ OUT=logs/op_service.log
 HEARTBEAT=logs/heartbeat.json
 SUPERVISE=(--log logs/op_live.jsonl)
 BOT=(.venv/bin/python -u scripts/openpoker_bot.py --hands 100000000 --search-seconds 4
-     --log logs/op_live.jsonl --opponents-db logs/opponents.db)
+     --pf-shove-top 0.05 --log logs/op_live.jsonl --opponents-db logs/opponents.db)
 . scripts/service_common.sh
 
 case "${1:-}" in
