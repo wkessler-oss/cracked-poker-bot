@@ -164,7 +164,7 @@ class RingAgent(TableAgent):
                  station_hands: int = STATION_HANDS, pf_defend: float = 0.0, pf_light3: float = 0.0,
                  pf_flat3: float = 0.0, aggro_damp: float = 0.0, eq_escalate: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
                  eq_thin: float = 0.0, eq_commit: float = 0.0, eq_commit_from: int = 2, eq_bluff: float = 0.0, read_bluff: float = 0.0, pf_hyper3: float = 0.0,
-                 pf_hyper_call: float = 0.0, pf_shove_top: float = 0.0, name: str = "ring-agent"):
+                 pf_hyper_call: float = 0.0, pf_shove_top: float = 0.0, pf_jam_top: float = 0.0, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
         self.rng = random.Random(seed)
@@ -248,6 +248,10 @@ class RingAgent(TableAgent):
         # takes every all-in for one of its own stack): call only with the equity for it
         # against this top share of hands (0: off).  Live, 75 shown ones: 0.05 fits best.
         self.pf_shove_top = pf_shove_top
+        # Our own preflop all-ins that put more than PF_DEEP times the tree's stack at risk: only
+        # with this top share of hands; the others play the tree's other actions (0: off).  Live,
+        # 35 such all-ins below the top 10% lost 14,500 +- 9,200 chips against folding.
+        self.pf_jam_top = pf_jam_top
         # Opponent models (opponents/model.py PreflopModel) mixed into the preflop belief
         # updates; players are known by name through ``seat_names`` (set before new_hand).
         self.models = models
@@ -655,6 +659,24 @@ class RingAgent(TableAgent):
         self._lose_preflop()  # the tree has no such call: the equity rule plays on from here
         return Action.call() if eq > cost / (pot + cost) + 0.05 else Action.fold()
 
+    def _strong_jams(self, table: np.ndarray, classes, amounts) -> np.ndarray:
+        """pf_jam_top: action mixes (one row per hand class in ``classes``) with the all-ins of
+        the weaker hands moved to their other actions, in proportion (all to the fold, or the
+        call, when there are none)."""
+        jam = np.asarray(amounts) >= self.pf.tree.stack
+        weak = np.asarray(preflop_rank())[classes] < 1.0 - self.pf_jam_top
+        t = table.copy()
+        t[np.ix_(weak, jam)] = 0.0
+        left = t.sum(axis=1)
+        t[left <= 0, int(np.argmin(amounts))] = 1.0
+        return t / t.sum(axis=1, keepdims=True)
+
+    def _deep_jam(self) -> bool:
+        """Would an all-in here put more than PF_DEEP times the tree's stack at risk?"""
+        real, me = self.real, self.seat
+        risk = min(real.stacks[me], max(real.stacks[s] for s in real.in_hand() if s != me))
+        return risk > PF_DEEP * self.pf.config.stack_bb * real.config.big_blind
+
     def _pf_act(self, hole) -> Action | None:
         if self.pf_lost:
             return None
@@ -663,6 +685,12 @@ class RingAgent(TableAgent):
             self._lose_preflop()
             return None
         probs = self._pf_probs(node, hole)
+        table = self._pf_table(node)
+        strong_jams = self.pf_jam_top > 0 and self._deep_jam()
+        if strong_jams:
+            amounts = t.edge_amount[int(t.child_start[node]):][:int(t.num_children[node])]
+            table = self._strong_jams(table, np.arange(169), amounts)
+            probs = self._strong_jams(probs[None], [preflop_class(*hole)], amounts)[0]
         limp_to = self._no_limp_edges(node) if self.pf_no_limp else None
         if limp_to is not None:
             call, opener = limp_to
@@ -682,15 +710,13 @@ class RingAgent(TableAgent):
         e = self.rng.choices(range(len(probs)), weights=probs)[0]
         amt = int(t.edge_amount[t.child_start[node] + e])
         if limp_to is not None and e == limp_to[1]:  # our range now holds the old limps too
-            table = self._pf_table(node)
             self._pf_advance(self.seat, e, (table[COMBO_CLASS, e] + table[COMBO_CLASS, limp_to[0]], 1.0))
         elif shift is not None and e in (shift[0], shift[1]):  # our range: the shifted columns
             src, target, share = shift
-            table = self._pf_table(node)
             col = table[:, target] + share * table[:, src] if e == target else (1 - share) * table[:, src]
             self._pf_advance(self.seat, e, (col[COMBO_CLASS], 1.0))
         else:
-            self._pf_advance(self.seat, e)
+            self._pf_advance(self.seat, e, (table[COMBO_CLASS, e], 1.0) if strong_jams else None)
         if amt < 0:
             return Action.fold() if real.can_fold() else Action.call()
         if amt == 0:

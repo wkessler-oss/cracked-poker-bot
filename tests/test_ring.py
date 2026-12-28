@@ -555,6 +555,42 @@ def test_deep_preflop_shoves_are_called_only_by_the_strongest_hands(preflop3, ho
     assert off._deep_shove_act(masked_view(s, 0)) is None
 
 
+class _Jammer(RingAgent):
+    """Always takes the blueprint's all-in."""
+
+    def _pf_probs(self, node, hole):
+        t = self.pf.tree
+        s0, k = int(t.child_start[node]), int(t.num_children[node])
+        return (t.edge_amount[s0:s0 + k] >= t.stack).astype(float)
+
+
+@pytest.mark.parametrize("hole, stacks, top, jams", [
+    ("Kc5s", [7000, 7000, 7000], 0.1, False),
+    ("AhAs", [7000, 7000, 7000], 0.1, True),
+    ("Kc5s", [7000, 2000, 1800], 0.1, True),  # only 100bb at risk: left to the blueprint
+    ("Kc5s", [7000, 7000, 7000], 0.0, True),  # off
+])
+def test_deep_preflop_all_ins_are_made_only_with_the_strongest_hands(preflop3, hole, stacks, top, jams):
+    holes = [tuple(cards_from_str(h)) for h in (hole, "KhKd", "7c2d")]
+    s = TableState.new_hand(TableConfig(), stacks, 0, holes, tuple(cards_from_str("6cAd3s5dQs")))
+    agent = _Jammer({3: preflop3}, None, seed=1, pf_jam_top=top)
+    agent.new_hand(0, 3, 0)
+    a = agent.act(masked_view(s, 0))
+    assert (repr(a) == repr(Action.raise_to(7000))) == jams
+    if top and jams and min(stacks) == 7000:  # others know we hold a strong hand
+        weak = np.asarray(preflop_rank())[COMBO_CLASS] < 0.9
+        assert agent.beliefs[0][weak].sum() == 0 < agent.beliefs[0].sum()
+
+
+def test_strong_jams_keep_the_other_actions_in_proportion(preflop3):
+    agent = RingAgent({3: preflop3}, None, seed=1, pf_jam_top=0.1)
+    agent.new_hand(0, 3, 0)
+    k5, aces = (preflop_class(*cards_from_str(h)) for h in ("Kc5s", "AhAs"))
+    stack = preflop3.tree.stack
+    got = agent._strong_jams(np.array([[0.1, 0.3, 0.6], [0.0, 0.0, 1.0], [0.1, 0.3, 0.6]]), [k5, k5, aces], [-1, 0, stack])
+    np.testing.assert_allclose(got, [[0.25, 0.75, 0.0], [1.0, 0.0, 0.0], [0.1, 0.3, 0.6]])
+
+
 def test_commit_guard_leaves_preflop_alone():
     """The equity rule also plays preflop once the blueprint is lost: no board to cut ranges on."""
     rng = random.Random(4)
