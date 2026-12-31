@@ -37,6 +37,8 @@ class MockResult:
     timeouts: int = 0
     remote_net: int = 0  # chips won by the remote client
     chips_ok: bool = True
+    remote_stacks: list = field(default_factory=list)  # the remote client's stack at each hand's start
+    banked: list = field(default_factory=list)  # its stack each time it left the table
     log: list = field(default_factory=list)
 
 
@@ -60,6 +62,7 @@ class MockTable:
         self.stacks[remote_seat] = buy_in
         self.dealer = min(self.stacks)
         self.seq = 0
+        self.leaving = False  # the remote client asked to leave: done when the hand is over
         self.result = MockResult()
 
     def _envelope(self, msg: dict, hand_id: str | None) -> dict:
@@ -79,8 +82,22 @@ class MockTable:
         await send({"type": "table_joined", "table_id": "t-mock", "seat": self.remote,
                     "players": [{"seat": s, "name": f"p{s}", "stack": st} for s, st in sorted(self.stacks.items())]})
         for h in range(hands):
+            self.result.remote_stacks.append(self.stacks[self.remote])
             await self._hand(send, recv, f"h-{h}")
+            if self.leaving:
+                await self._reseat_remote(send, recv)
         return self.result
+
+    async def _reseat_remote(self, send, recv) -> None:
+        self.leaving = False
+        self.result.banked.append(self.stacks[self.remote])
+        await send({"type": "player_left", "seat": self.remote, "name": f"p{self.remote}", "reason": "left",
+                    "table_id": "t-mock"})
+        while (await recv()).get("type") != "join_lobby":
+            pass
+        self.stacks[self.remote] = self.buy_in
+        await send({"type": "table_joined", "table_id": "t-mock", "seat": self.remote,
+                    "players": [{"seat": s, "name": f"p{s}", "stack": st} for s, st in sorted(self.stacks.items())]})
 
     async def _hand(self, send, recv, hand_id: str) -> None:
         seats = sorted(self.stacks)
@@ -214,6 +231,8 @@ class MockTable:
             except asyncio.TimeoutError:
                 self.result.timeouts += 1
                 return Action.fold() if s.to_call() > 0 else Action.call()
+            if m.get("type") == "leave_table":
+                self.leaving = True
             if m.get("type") != "action":
                 continue
             a, code = self._parse(s, m, token, hand_id, valid)

@@ -64,8 +64,10 @@ class Stats:
 
 class Session:
     def __init__(self, agent: TableAgent, *, buy_in: int = 2000, auto_rebuy: bool = True,
-                 seed: int = 0, log=None, rules: dict | None = None):
+                 seed: int = 0, log=None, rules: dict | None = None, leave_at: int = 0):
         self.agent = agent
+        self.leave_at = leave_at  # after a hand with at least this stack, sit down afresh (0: never)
+        self._requeue = False  # queue again once the server says we have left our seat
         # Table rules the docs leave open; replaced by whichever the server's messages fit.
         self.rules = dict(DEFAULT_RULES, **(rules or {}))
         self.notes: list[dict] = []  # replica breaks, rule changes, decisions: for the message log
@@ -143,6 +145,7 @@ class Session:
             self._abandon_hand()
         self.table_id = msg.get("table_id")
         self.my_seat = msg.get("seat")
+        self._requeue = False
         self.roster = {p["seat"]: {"name": p.get("name"), "stack": p.get("stack", 0)}
                        for p in msg.get("players", [])}
         self.last_table_seq = -1
@@ -324,7 +327,7 @@ class Session:
             if ev.get("type") == "hand_start":
                 ev = {**ev, "_replayed": True}
             o, r = self.handle(ev)
-            out += o
+            out += [m for m in o if m["type"] != "leave_table"]  # an old result: we may be in a hand
             req = r or req
         snap = msg.get("snapshot")
         if msg.get("role") == "spectator" and self.table_id is not None:
@@ -344,6 +347,9 @@ class Session:
             else:
                 self.roster[seat] = {"name": None, "stack": v}
         self._finish_hand()
+        if self.leave_at and self.roster.get(self.my_seat, {}).get("stack", 0) >= self.leave_at:
+            self._requeue = True
+            return [{"type": "leave_table"}], None  # the stack goes to our balance
 
     def _on_action_rejected(self, msg):
         if self._replaying:
@@ -372,6 +378,9 @@ class Session:
         return [{"type": "join_lobby", "buy_in": self.buy_in}], None
 
     def _on_player_left(self, msg):
+        if msg.get("seat") == self.my_seat and self._requeue:
+            self._requeue = False
+            return self._on_table_closed(msg)
         if msg.get("seat") == self.my_seat and msg.get("reason") == "busted":
             self.table_id = None
         self.roster.pop(msg.get("seat"), None)
@@ -386,6 +395,8 @@ class Session:
             return [{"type": "rebuy", "amount": 0}], None  # balance below the minimum: rebuy, then join
         if code == "cannot_rebuy":
             return [{"type": "join_lobby", "buy_in": self.buy_in}], None
+        if code == "already_seated" and self.table_id is None:
+            self._requeue = True  # we asked before the server freed our old seat
         if code == "not_at_table" and self.table_id is not None:
             return self._on_table_closed(msg)  # unseated while we were disconnected: queue again
 

@@ -53,7 +53,7 @@ async def run_mock(args, agent) -> None:
     table = MockTable(field, 2, seed=rng.randrange(2**31),
                       field_stacks={s: rng.randrange(1000, 5001) for s in seats})
     server, port, done = await serve(table, args.hands, api_key="mock")
-    session = Session(agent, buy_in=args.buy_in, seed=rng.randrange(2**31), log=print)
+    session = Session(agent, buy_in=args.buy_in, seed=rng.randrange(2**31), log=print, leave_at=args.leave_at)
     client = Client(session, "mock", url=f"ws://127.0.0.1:{port}", max_hands=args.hands,
                     think_seconds=args.think_seconds, log_path=args.log, api=None)
     await client.run()
@@ -67,7 +67,8 @@ async def run_live(args, agent) -> None:
     if not key:
         sys.exit("set OPENPOKER_API_KEY to play on Open Poker")
     rules = load_rules(args.rules_file)
-    session = Session(agent, buy_in=args.buy_in, seed=random.randrange(2**31), log=print, rules=rules)
+    session = Session(agent, buy_in=args.buy_in, seed=random.randrange(2**31), log=print, rules=rules,
+                      leave_at=args.leave_at)
     hook, store = opponent_updater(args.opponents_db, rules)
     if args.models:  # step 3: opponent models in the preflop belief updates
         from pokerbot.opponents.model import PreflopModel
@@ -149,6 +150,8 @@ def main() -> None:
     p.add_argument("--mock", action="store_true", help="play a local mock table instead of Open Poker")
     p.add_argument("--hands", type=int, default=100)
     p.add_argument("--buy-in", type=int, default=2000)
+    p.add_argument("--leave-at", type=int, default=0,
+                   help="after a hand with at least this stack, leave and sit down again with the buy-in (0: never)")
     p.add_argument("--preflop-dir", default="checkpoints/preflop")
     p.add_argument("--stack-bb", type=int, default=100)
     p.add_argument("--hu-blueprint", default="checkpoints/medium500")

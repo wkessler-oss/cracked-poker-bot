@@ -301,3 +301,61 @@ def test_a_disconnected_seat_with_chips_is_not_dealt_in():
     assert rec.summary.hands == 4
     assert rec.summary.broken == 0, rec.summary.reasons
     assert all(2 not in [p["seat"] for p in r["players"]] for r in rec.records)  # seat 2 sat out
+
+
+def _seated(**kw):
+    s = Session(RingCallBot(), **kw)
+    s.handle({"type": "table_joined", "table_id": "A", "seat": 3, "players": []})
+    return s
+
+
+def _result(**stacks):
+    return {"type": "hand_result", "table_id": "A", "final_stacks": {k[1:]: v for k, v in stacks.items()}}
+
+
+LEFT = {"type": "player_left", "table_id": "A", "seat": 3, "name": "me", "reason": "left"}
+JOIN = [{"type": "join_lobby", "buy_in": 2000}]
+
+
+def test_a_big_stack_leaves_and_sits_down_again_with_the_buy_in():
+    s = _seated(leave_at=4000)
+    assert s.handle(_result(s3=3999, s1=9000))[0] == []
+    assert s.handle(_result(s3=4000, s1=9000))[0] == [{"type": "leave_table"}]
+    assert s.handle({**LEFT, "seat": 1})[0] == []  # someone else left
+    assert s.handle(LEFT)[0] == JOIN and s.table_id is None  # only once the server says we are out
+    assert s.handle(LEFT)[0] == []
+
+
+def test_a_big_stack_stays_by_default():
+    assert _seated().handle(_result(s3=50000))[0] == []
+
+
+def test_a_replayed_hand_result_does_not_leave():
+    """A resync can replay an old hand's result while we are already in the next hand;
+    leaving then would forfeit the chips in the pot."""
+    s = _seated(leave_at=4000)
+    out, _ = s.handle({"type": "resync_response", "table_id": "A", "role": "player",
+                       "replayed_events": [_result(s3=9000)], "snapshot": None})
+    assert out == []
+
+
+def test_joining_before_the_server_frees_our_seat_queues_again():
+    """Live 2026-12-30: the join after a bust was refused ("already_seated") because the
+    server had not freed the seat yet, and the session sat idle for 15 minutes."""
+    s = _seated()
+    assert s.handle({"type": "busted", "table_id": "A", "options": ["rebuy", "leave"]})[0] == JOIN
+    assert s.handle({"type": "error", "code": "already_seated", "table_id": "A", "seat": 3})[0] == []
+    assert s.handle({**LEFT, "reason": "busted"})[0] == JOIN
+
+
+def test_leaving_with_a_big_stack_against_the_mock():
+    field = _field([0, 1, 4, 5], seed=3)
+    table = MockTable(field, 2, seed=21, field_stacks={s: 5000 for s in field})
+    session = Session(RingCallBot(), seed=1, leave_at=4000)
+    res = asyncio.run(_direct(session, table, 300))
+    assert res.hands == 300 and res.chips_ok and res.rejected == 0 and res.timeouts == 0
+    assert session.stats.broken_hands == 0, session.stats.reasons
+    assert res.banked
+    # the mock reads the request during the next hand, so a big stack plays at most a hand or two more
+    s = res.remote_stacks
+    assert max(s) >= 4000 and not any(min(s[i:i + 4]) >= 4000 for i in range(len(s) - 3))
