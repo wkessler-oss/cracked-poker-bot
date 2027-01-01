@@ -582,6 +582,33 @@ def test_deep_preflop_all_ins_are_made_only_with_the_strongest_hands(preflop3, h
         assert agent.beliefs[0][weak].sum() == 0 < agent.beliefs[0].sum()
 
 
+@pytest.mark.parametrize("hole, before, top, pushes", [
+    ("QhQs", [], 0.1, True),  # first in
+    ("Kc5s", [], 0.1, False),
+    ("QhQs", [Action.call()], 0.1, True),  # over a limp
+    ("QhQs", [Action.raise_to(50)], 0.1, True),  # over one raise
+    ("Kc5s", [Action.raise_to(50)], 0.1, False),
+    ("QhQs", [Action.raise_to(50), Action.raise_to(150)], 0.1, False),  # a re-raise: as before
+    ("QhQs", [Action.raise_to(800)], 0.1, False),  # a huge raise: as before
+    ("QhQs", [Action.raise_to(2000)], 0.1, False),
+    ("QhQs", [], 0.0, False),  # off
+])
+def test_strongest_hands_push_all_in_first_in_or_over_one_raise(preflop3, hole, before, top, pushes):
+    me = len(before)
+    holes = [tuple(cards_from_str(h)) for h in ("7c2d", "8c3d", "9c4d")]
+    holes[me] = tuple(cards_from_str(hole))
+    s = TableState.new_hand(TableConfig(), [2000] * 3, 0, holes, tuple(cards_from_str("6cAd3s5dJs")))
+    for a in before:
+        s.apply(a)
+    agent = RingAgent({3: preflop3}, None, seed=1, equity_samples=50, pf_push_top=top)
+    agent.new_hand(me, 3, 0)
+    agent._sync(masked_view(s, me))
+    a = agent._push_act(s.hole[me])
+    assert repr(a) == (repr(Action.raise_to(2000)) if pushes else "None")
+    if pushes:
+        assert repr(agent.act(masked_view(s, me))) == repr(Action.raise_to(2000))
+
+
 def test_strong_jams_keep_the_other_actions_in_proportion(preflop3):
     agent = RingAgent({3: preflop3}, None, seed=1, pf_jam_top=0.1)
     agent.new_hand(0, 3, 0)

@@ -59,6 +59,7 @@ PF_PURIFY = 0.05  # pf_purify: actions the blueprint takes less often than this 
 PF_THIN_MASS = 5_000.0  # pf_rank: nodes whose median strategy weight per hand class is lower are
 #                         undertrained: their frequencies are kept but given out by hand strength
 PF_DEEP = 1.2  # pf_deep_cap: a tree all-in is a raise to the tree's stack when ours is deeper than this
+PF_PUSH_BB = 40  # pf_push_top: raises of this many big blinds or more are left to the other rules
 HU_BB = 100  # the heads-up engine's big blind
 OVERBET = 1.5  # pot fraction from which ``overbet_reads`` reads a bet
 STATION_VPIP = 0.6  # station_tilt: a player who voluntarily enters this share of pots or more ...
@@ -164,7 +165,8 @@ class RingAgent(TableAgent):
                  station_hands: int = STATION_HANDS, pf_defend: float = 0.0, pf_light3: float = 0.0,
                  pf_flat3: float = 0.0, aggro_damp: float = 0.0, eq_escalate: float = 0.0, pf_open: float = 0.0, eq_bet: float = 2 / 3,
                  eq_thin: float = 0.0, eq_commit: float = 0.0, eq_commit_from: int = 2, eq_bluff: float = 0.0, read_bluff: float = 0.0, pf_hyper3: float = 0.0,
-                 pf_hyper_call: float = 0.0, pf_shove_top: float = 0.0, pf_jam_top: float = 0.0, name: str = "ring-agent"):
+                 pf_hyper_call: float = 0.0, pf_shove_top: float = 0.0, pf_jam_top: float = 0.0,
+                 pf_push_top: float = 0.0, name: str = "ring-agent"):
         self.preflop = preflop
         self.hu_bp = hu_blueprint
         self.rng = random.Random(seed)
@@ -252,6 +254,10 @@ class RingAgent(TableAgent):
         # with this top share of hands; the others play the tree's other actions (0: off).  Live,
         # 35 such all-ins below the top 10% lost 14,500 +- 9,200 chips against folding.
         self.pf_jam_top = pf_jam_top
+        # First in, or over one raise below PF_PUSH_BB: all-in with this top share of hands (0: off).
+        # Live, 81 tight players who rarely fold call an all-in open 28% of the time, as often as a
+        # small one, and 70% when they have raised themselves.
+        self.pf_push_top = pf_push_top
         # Opponent models (opponents/model.py PreflopModel) mixed into the preflop belief
         # updates; players are known by name through ``seat_names`` (set before new_hand).
         self.models = models
@@ -659,6 +665,17 @@ class RingAgent(TableAgent):
         self._lose_preflop()  # the tree has no such call: the equity rule plays on from here
         return Action.call() if eq > cost / (pot + cost) + 0.05 else Action.fold()
 
+    def _push_act(self, hole) -> Action | None:
+        """pf_push_top: all-in with the strongest hands, first in or over one normal raise, else None."""
+        real = self.real
+        b = real.raise_bounds()
+        if not self.pf_push_top or b is None or self._street_raises(PREFLOP) > 1 \
+                or real.max_bet() >= PF_PUSH_BB * real.config.big_blind \
+                or preflop_rank()[preflop_class(*hole)] < 1.0 - self.pf_push_top:
+            return None
+        self._lose_preflop()
+        return Action.raise_to(b[1])
+
     def _strong_jams(self, table: np.ndarray, classes, amounts) -> np.ndarray:
         """pf_jam_top: action mixes (one row per hand class in ``classes``) with the all-ins of
         the weaker hands moved to their other actions, in proportion (all to the fold, or the
@@ -744,7 +761,7 @@ class RingAgent(TableAgent):
         hole = view.hole[self.seat]
         action = None
         if real.street == PREFLOP:
-            action = self._deep_shove_act(view) or self._pf_act(hole)
+            action = self._deep_shove_act(view) or self._push_act(hole) or self._pf_act(hole)
         elif self._heads_up_street(real.street):
             action = self._hu_act(view, hole, deadline)
         if action is None:
